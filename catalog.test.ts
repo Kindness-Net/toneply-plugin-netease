@@ -1,0 +1,281 @@
+import { expect, test } from "nsh/test";
+import { NetEaseCatalog } from "./catalog";
+import type { CollectionRef, Track } from "./host/media";
+
+const art = "https://p1.music.126.net/cover==/42.jpg";
+const collection: CollectionRef = {
+  id: 9_101_001_002, kind: "playlist", title: "收藏", subtitle: "", count: 600,
+};
+const song = {
+  id: 3_487_654_321, name: "测试曲目", artists: [{ id: 12, name: "甲" }, { id: 13, name: "乙" }],
+  album: { id: 5, name: "测试专辑", picUrl: art }, duration: 181_750,
+};
+function json(data: unknown): Response {
+  return new Response(JSON.stringify(data), { headers: { "content-type": "text/plain" } });
+}
+
+test("NetEase accepts canonical, mobile, embedded share text and hash links", () => {
+  const parse = NetEaseCatalog.parseShare;
+  expect(parse("https://music.163.com/song?id=3487654321")).toEqual({ kind: "song", id: song.id });
+  expect(parse("https://music.163.com/#/album?id=501&userid=12")).toEqual({ kind: "album", id: 501 });
+  expect(parse("https://m.music.163.com/m/artist/42/")).toEqual({ kind: "artist", id: 42 });
+  expect(parse("分享《收藏》https://y.music.163.com/m/playlist?app_version=1&id=9101001002 (@网易云音乐)"))
+    .toEqual({ kind: "playlist", id: collection.id });
+  expect(parse("http://music.163.com/#/discover/toplist?id=75")).toEqual({ kind: "playlist", id: 75 });
+});
+
+test("NetEase refuses ambiguous IDs, arbitrary hosts, embedded redirects and media URLs", () => {
+  for (const input of [
+    "https://music.163.com.invalid/song?id=1", "https://music.163.com@invalid.example/song?id=1",
+    "https://user@music.163.com/song?id=1", "https://music.163.com:8443/song?id=1",
+    "https://invalid.example/?redirect=https://music.163.com/song?id=1",
+    "https://music.163.com/#//invalid.example/song?id=1", "file:///song?id=1",
+    "https://music.163.com/song/media/outer/url?id=1", "https://music.163.com/song?id=1&id=2",
+    "https://music.163.com/song/1?id=2", "https://music.163.com/song?id=0",
+    "https://music.163.com/?id=1#/playlist?id=2",
+    "https://music.163.com/song?id=-2", "https://music.163.com/song?id=1.5",
+    "https://music.163.com/song?id=9007199254740992", "123", "https://163cn.tv/abc",
+  ]) expect(NetEaseCatalog.parseShare(input)).toBeUndefined();
+});
+
+test("NetEase resolves short shares with one clean HEAD and never follows the Location", async () => {
+  const requests: string[] = [];
+  let location = "https://y.music.163.com/m/song?userid=11&id=82";
+  const catalog = new NetEaseCatalog(async (url, options) => {
+    requests.push([options.method, options.credentials, options.redirect, url].join(" "));
+    return new Response(null, { status: 302, headers: { location } });
+  });
+  const short = "分享 http://163cn.tv/a12B_34?userid=11";
+  expect(NetEaseCatalog.isShortShare(short)).toBe(true);
+  expect(await catalog.resolveShare(short)).toEqual({ kind: "song", id: 82 });
+  expect(requests).toEqual(["HEAD omit manual https://163cn.tv/a12B_34"]);
+  for (location of ["https://invalid.example/song?id=1", "http://music.163.com/song?id=1",
+    "https://163cn.tv/loop", "https://music.163.com@invalid.example/song?id=1"]) {
+    expect(await catalog.resolveShare(short)).toBeUndefined();
+  }
+  expect(await catalog.resolveShare("https://163cn.tv.invalid/abc")).toBeUndefined();
+  expect(await catalog.resolveShare("https://music.163.com/album?id=25")).toEqual({ kind: "album", id: 25 });
+  expect(requests.length).toBe(5);
+});
+
+test("NetEase artwork is HTTPS, limited to catalog CDNs and stripped of query and fragment", () => {
+  const cover = NetEaseCatalog.artworkURL;
+  expect(cover("http://p1.music.126.net/cover==/42.jpg?tracking=xyz#user")).toBe(art);
+  expect(cover("https://p2.music.126.net/i/123.webp")).toBe("https://p2.music.126.net/i/123.webp");
+  for (const input of [undefined, "file:///cover.png", "http://p1.music.126.net@site.test/a.jpg",
+    "https://p1.music.126.net.music.fake/a.jpg", "https://p1.music.126.net:8080/a.png",
+    "https://p3.music.126.net/a.png", "https://p1.music.126.net/a.mp3", "data:image/png,abc"]) {
+    expect(cover(input)).toBeUndefined();
+  }
+});
+
+test("NetEase handles chart frequency, categories, tall IDs and private request settings", async () => {
+  const calls: [URL, RequestInit][] = [];
+  const item = { id: collection.id, name: "示例", trackCount: 33, coverImgUrl: art };
+  const catalog = new NetEaseCatalog(async (url, init) => {
+    calls.push([new URL(url), init]);
+    return json({ code: 200, list: [{ ...item, updateFrequency: "每周" }],
+      playlists: [{ ...item, creator: { nickname: "创建者", userId: 33 } }, item] });
+  });
+  expect(await catalog.charts()).toEqual([{ ...collection, title: "示例", subtitle: "每周", artwork: art, count: 33 }]);
+  expect(await catalog.recommendations(1, "华语 & 摇滚")).toEqual([
+    { ...collection, title: "示例", subtitle: "创建者", artwork: art, count: 33 },
+  ]);
+  expect(calls[0][0].href).toBe("https://music.163.com/api/toplist/detail");
+  expect(calls[1][0].searchParams.get("cat")).toBe("华语 & 摇滚");
+  expect(calls[1][0].searchParams.get("limit")).toBe("1");
+  for (const [url, options] of calls) {
+    expect(url.origin).toBe("https://music.163.com");
+    expect(options).toMatchObject({ credentials: "omit", cache: "no-store", redirect: "manual" });
+    expect(new Headers(options.headers).has("cookie")).toBe(false);
+  }
+});
+
+test("NetEase maps visible playlist rows, tolerates absent metadata and keeps repeated entries", async () => {
+  const entries = [
+    { ...song, mp3Url: "private", debugToken: "private" }, null, {}, { id: -2, name: "无效" },
+    { id: "8", name: "空白", artists: null, duration: -1, album: null }, song,
+  ];
+  const catalog = new NetEaseCatalog(async () => json({ code: 200, result: { tracks: entries, trackCount: 600 } }));
+  const tracks = await catalog.songs(collection);
+  expect(tracks.length).toBe(3);
+  expect(tracks[0]).toEqual({
+    id: "netease:3487654321", title: "测试曲目", artist: "甲 / 乙", artistID: 12,
+    album: "测试专辑", albumID: 5, duration: 181.75, artwork: art,
+  });
+  expect(tracks[1]).toMatchObject({ id: "netease:8", artist: "未知歌手", duration: 0, album: "" });
+  expect(tracks[2]).toEqual(tracks[0]);
+});
+
+test("NetEase keeps only display fields in a large playlist and rejects excessive row counts", async () => {
+  const entries = Array.from({ length: 1000 }, (_, index) =>
+    ({ ...song, id: 1000 + index, extraMetadata: "x".repeat(768) }));
+  const catalog = new NetEaseCatalog(async () => json({ code: 200, result: { tracks: entries } }));
+  const found = await catalog.songs(collection);
+  expect(found.length).toBe(1000);
+  expect(found[999].id).toBe("netease:1999");
+  expect(JSON.stringify(found).includes("extraMetadata")).toBe(false);
+  const excessive = new NetEaseCatalog(async () => json({ code: 200, result: { tracks: Array(5001).fill(null) } }));
+  await expect(excessive.songs(collection)).rejects.toMatchObject({ code: "size" });
+});
+
+test("NetEase loads artist highlights, album fallback metadata and individual tracks by exact ID", async () => {
+  const catalog = new NetEaseCatalog(async url => {
+    const path = new URL(url).pathname;
+    if (path.startsWith("/api/artist/")) return json({ code: 200, hotSongs: [song] });
+    if (path.startsWith("/api/album/")) return json({ code: 200,
+      album: { id: 6, name: "新专辑", picUrl: art, songs: [{ id: 16, name: "新单曲", ar: [{ name: "丙" }], dt: 5050 }] } });
+    return json({ code: 200, songs: [song] });
+  });
+  expect((await catalog.songs({ ...collection, kind: "album", id: 6 }))[0])
+    .toMatchObject({ id: "netease:16", title: "新单曲", artist: "丙", album: "新专辑", albumID: 6, artwork: art, duration: 5.05 });
+  expect((await catalog.songs({ ...collection, kind: "artist" }))[0]).toEqual(await catalog.song(song.id));
+  await expect(catalog.song(11)).rejects.toMatchObject({ code: "missing" });
+  await expect(catalog.song(NaN)).rejects.toMatchObject({ code: "missing" });
+  await expect(catalog.songs({ ...collection, kind: "album", id: 7 })).rejects.toMatchObject({ code: "missing" });
+});
+
+test("NetEase projects album and artist headers without carrying private or stream fields into favorites", async () => {
+  const catalog = new NetEaseCatalog(async url => url.includes("/album/") ? json({
+    code: 200, album: { id: 6, name: " 藏在雨里 ", artist: { name: "歌手乙" }, size: 12,
+      picUrl: art + "?private=1", songs: [song], privateId: 66 },
+  }) : json({ code: 200, artist: { name: "歌手甲", id: 17, musicSize: 382, picUrl: art },
+    hotSongs: [{ ...song, mp3Url: "private" }] }));
+  const details: CollectionRef[] = [];
+  for (const kind of ["album", "artist"] as const) {
+    const id = kind === "artist" ? 17 : 6;
+    await catalog.songs({ ...collection, id, kind }, undefined, item => details.push(item));
+  }
+  expect(details).toEqual([
+    { kind: "album", id: 6, title: "藏在雨里", subtitle: "歌手乙", count: 12, artwork: art },
+    { kind: "artist", id: 17, title: "歌手甲", subtitle: "382 首单曲", count: 382, artwork: art },
+  ]);
+});
+
+test("NetEase batches missing covers, preserves order and does not replace search metadata", async () => {
+  const requests: URL[] = [];
+  const catalog = new NetEaseCatalog(async url => {
+    requests.push(new URL(url));
+    if (requests.length === 1) return json({ code: 200, result: { songs: [
+      { id: 1, name: "第一首" }, song, { id: 2, name: "第二首" }, { id: 1, name: "重复" },
+    ] } });
+    return json({ code: 200, songs: [{ ...song, id: 2 }, { ...song, id: 1 }] });
+  });
+  let firstPage: Track[] = [];
+  const found = await catalog.searchSongs(" 音乐 & + ?= ", 25, 25, undefined, rows => {
+    expect(requests.length).toBe(1);
+    firstPage = rows;
+  });
+  expect(firstPage.map(item => item.artwork)).toEqual([undefined, art, undefined, undefined]);
+  expect(found.map(item => item.title)).toEqual(["第一首", "测试曲目", "第二首", "重复"]);
+  expect(found.map(item => item.artwork)).toEqual([art, art, art, art]);
+  expect(requests.length).toBe(2);
+  expect(requests[0].searchParams.get("s")).toBe("音乐 & + ?=");
+  expect(requests[0].searchParams.get("offset")).toBe("25");
+  expect(requests[0].searchParams.get("type")).toBe("1");
+  expect(requests[1].searchParams.get("ids")).toBe("[1,2]");
+});
+
+test("NetEase keeps successful search rows when optional cover lookup fails", async () => {
+  const catalog = new NetEaseCatalog(async url =>
+    url.includes("/search/") ? json({ code: 200, result: { songs: [{ id: 1, name: "无封面" }] } })
+      : new Response(null, { status: 429 }));
+  expect((await catalog.searchSongs("示例"))[0]).toMatchObject({ id: "netease:1", title: "无封面" });
+});
+
+test("NetEase scopes searches by collection type and avoids network for blank queries", async () => {
+  const types: string[] = [];
+  const catalog = new NetEaseCatalog(async url => {
+    types.push(new URL(url).searchParams.get("type") ?? "");
+    return json({ code: 200, result: {
+      albums: [{ id: 1, name: "专辑", size: 8, artist: { name: "甲" } }],
+      artists: [{ id: 2, name: "乙", musicSize: 46 }],
+      playlists: [{ id: 3, name: "歌单", trackCount: 55 }],
+    } });
+  });
+  expect(await catalog.searchSongs("   ")).toEqual([]);
+  expect(await catalog.searchCollections("", "artist")).toEqual([]);
+  expect((await catalog.searchCollections("甲", "album"))[0]).toMatchObject({ kind: "album", subtitle: "甲", count: 8 });
+  expect((await catalog.searchCollections("乙", "artist"))[0]).toMatchObject({ kind: "artist", count: 46 });
+  expect((await catalog.searchCollections("歌单", "playlist"))[0]).toMatchObject({ kind: "playlist", count: 55 });
+  expect(types).toEqual(["10", "100", "1000"]);
+});
+
+test("NetEase consumes bounded search pages even if a service ignores the requested limit", async () => {
+  const queries: URLSearchParams[] = [];
+  const catalog = new NetEaseCatalog(async url => {
+    queries.push(new URL(url).searchParams);
+    return json({ code: 200, result: { songs: [song, song, song] } });
+  });
+  expect((await catalog.searchSongs("测试", -1, 2)).length).toBe(2);
+  expect(queries[0].get("offset")).toBe("0");
+  await catalog.searchSongs("测试", 100, 10_000);
+  expect(queries[1].get("limit")).toBe("100");
+});
+
+test("NetEase distinguishes transport, restriction, missing, invalid and oversized responses", async () => {
+  const cases: [() => Response, string][] = [
+    [() => { throw new Error("credentials and internal details"); }, "network"],
+    [() => new Response(null, { status: 429 }), "busy"],
+    [() => json({ code: -462, message: "internal message" }), "restricted"],
+    [() => json({ code: 404 }), "missing"],
+    [() => new Response("not JSON"), "invalid"],
+    [() => new Response("{}", { headers: { "content-type": "text/html" } }), "invalid"],
+    [() => new Response(null, { status: 302, headers: { location: "https://example.org" } }), "invalid"],
+    [() => json({ code: 200, list: null }), "invalid"],
+    [() => new Response("{}", { headers: { "content-length": "8000000" } }), "size"],
+    [() => new Response(new Uint8Array(4 * 1024 * 1024 + 1)), "size"],
+  ];
+  for (const [produce, code] of cases) {
+    await expect(new NetEaseCatalog(async () => produce()).charts()).rejects.toMatchObject({ name: "CatalogError", code });
+  }
+});
+
+test("NetEase decodes split UTF-8 without corrupting the title", async () => {
+  const data = new TextEncoder().encode('{"code":200,"list":[{"id":7,"name":"叠音"}]}');
+  const catalog = new NetEaseCatalog(async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const value of data) controller.enqueue(Uint8Array.of(value));
+      controller.close();
+    },
+  })));
+  expect((await catalog.charts())[0].title).toBe("叠音");
+});
+
+test("NetEase respects cancellation before I/O and while the artwork lookup is pending", async () => {
+  const controller = new AbortController();
+  let count = 0;
+  const catalog = new NetEaseCatalog(async () => {
+    if (++count === 1) return json({ code: 200, result: { songs: [{ id: 1, name: "封面" }] } });
+    controller.abort();
+    return json({ code: 200, songs: [] });
+  });
+  await expect(catalog.searchSongs("示例", 0, 5, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  await expect(catalog.charts(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(count).toBe(2);
+});
+
+test("NetEase cancels an open response instead of waiting for another chunk", async () => {
+  const controller = new AbortController();
+  let cancelled = false;
+  const catalog = new NetEaseCatalog(async () => new Response(new ReadableStream<Uint8Array>({
+    start(stream) {
+      stream.enqueue(new TextEncoder().encode('{"code":200,'));
+    },
+    pull() { controller.abort(); },
+    cancel() { cancelled = true; },
+  })));
+  await expect(catalog.charts(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(cancelled).toBe(true);
+});
+
+test("projects chart leaders from the same response without copying provider fields", async () => {
+  const client = new NetEaseCatalog(async () => json({ code: 200, list: [
+    { id: 1, name: "榜单", tracks: [{ first: "示例曲目", second: "歌手", hidden: 3 }] },
+    { id: 2, name: "无曲目", tracks: [] },
+    { id: 3, name: "无歌手", tracks: [{ first: "作品", second: null }] },
+  ] }));
+  const lists = await client.charts();
+  expect(lists.map(l => l.leader)).toEqual(["示例曲目 · 歌手", undefined, "作品"]);
+  expect(JSON.stringify(lists)).not.toContain("hidden");
+});
