@@ -50,3 +50,26 @@ test("registers without network traffic, opens no session and cleans up through 
     expect(calls).toBe(1);
   } finally { globalThis.fetch = original; }
 });
+
+test("reinstalling the source reuses a connection reader without creating per-account computations", () => {
+  // NSH gives computations created at activation the lifetime of the host.
+  // Require one shared method that consults only the current account signal.
+  const readers = new Set<() => boolean>();
+  let removed = 0;
+  for (let i = 0; i < 22; i++) {
+    const uninstall = activate({
+      register(source) {
+        const account = source.account!;
+        readers.add(account.connected);
+        expect(account.connected()).toBe(false);
+        return () => { account.disconnect(); removed++; };
+      },
+      online: () => false,
+      settingsOpen: () => false,
+      changed() {},
+    });
+    uninstall();
+  }
+  expect(removed).toBe(22);
+  expect(readers.size).toBe(1);
+});

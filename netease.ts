@@ -1,4 +1,4 @@
-import { batch, computed, signal } from "nsh";
+import { batch, signal } from "nsh";
 import { SourceError, type Stream } from "./host/audioSource";
 import { cloudLyrics } from "./cloudLyrics";
 import { cloudID, openID, type Track } from "./host/media";
@@ -40,7 +40,12 @@ function project(song: OpenSong): Track {
 // different lifetimes. None of them belongs to the library, history or queue.
 export class NetEaseSession {
   readonly status = signal<Status>("disconnected");
-  readonly connected = computed(() => this.status() === "guest" || this.status() === "member");
+  // A computed created outside a mounted view belongs to the host's lifetime
+  // and can retain this session after uninstall. Read the live signal directly.
+  connected() {
+    const status = this.status();
+    return status === "guest" || status === "member";
+  }
   readonly scanning = signal(false);
   readonly matrix = signal<string[]>([]);
   readonly notice = signal(noAccount);
