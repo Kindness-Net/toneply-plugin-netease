@@ -45,7 +45,7 @@ export const firstPlay: Track = {
 
 // A numeric catalog ID and an opaque provider ID are separate namespaces,
 // even when the opaque identifier consists entirely of digits.
-function parseTrack(track: Track) {
+function parseTrack(track: Pick<Track, "id">) {
   if (typeof track.id !== "string") return;
   const match = /^([^:-]{1,32})(?::([1-9]\d{0,15})|-open:([A-Za-z0-9_+=/-]{1,256}))$/.exec(track.id);
   if (!match || !validSourceKey(match[1])) return;
@@ -54,18 +54,18 @@ function parseTrack(track: Track) {
   if (Number.isSafeInteger(id)) return { source: match[1], id };
 }
 
-export function trackSource(track: Track): string | undefined {
+export function trackSource(track: Pick<Track, "id">): string | undefined {
   return parseTrack(track)?.source;
 }
 
-export function cloudID(track: Track): number | undefined {
+export function cloudID(track: Pick<Track, "id">): number | undefined {
   const id = parseTrack(track)?.id;
   return typeof id === "number" ? id : undefined;
 }
 
 // OpenAPI song identifiers are opaque. They are not the decimal identifiers
 // used by public share links and must never be converted into a number.
-export function openID(track: Track): string | undefined {
+export function openID(track: Pick<Track, "id">): string | undefined {
   const id = parseTrack(track)?.id;
   return typeof id === "string" ? id : undefined;
 }

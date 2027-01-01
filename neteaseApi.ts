@@ -45,6 +45,9 @@ type Preview = { start: number; end: number };
 
 const endpoint = "https://openapi.music.163.com/openapi/music/basic/";
 const libraryPaths = {
+  like: "playlist/song/like/v2",
+  addSong: "playlist/song/batch/like",
+  removeSong: "playlist/song/batch/delete",
   profile: "user/profile/get/v2",
   created: "playlist/created/get/v2",
   collected: "playlist/subed/get/v2",
@@ -152,6 +155,11 @@ async function read(response: Response, signal: AbortSignal, operation: Operatio
   subcodes(envelope);
   if (envelope.needLogin) fail("signIn");
   if (!visible(envelope)) fail("denied");
+  if (operation === "like" || operation === "addSong" || operation === "removeSong") {
+    if (envelope.failData != null || envelope.success === false) fail("denied");
+    if (envelope.data === true || (operation === "like" && envelope.data === null)) return {};
+    fail("unavailable");
+  }
   if (operation === "lyrics" && envelope.data === null) return { noLyric: true };
   if (operation === "listTracks" && envelope.data === null) return { tracks: [], trackCount: 0 };
   const data = row(envelope.data);

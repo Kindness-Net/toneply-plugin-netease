@@ -21,7 +21,7 @@ export default function activate(api: SourceHost) {
   const catalog = new NetEaseCatalog(fetch, online);
   const access = createAccess();
   const session = new NetEaseSession(access, new NetEaseApi(access),
-    expired => { if (active) api.changed(key, expired); }, online);
+    expired => { if (active) api.changed(key, expired); }, online, catalog);
   const deactivate = () => { catalog.cancelAll(); session.disconnect(); };
   const unregister = api.register({
     runtime: "sources", key, name: "网易云音乐", shareHosts, catalog, pages, deactivate,
@@ -59,7 +59,8 @@ export default function activate(api: SourceHost) {
       disconnect: () => session.disconnect(), cancelScan: () => session.cancelScan(),
       search: (...args) => session.search(...args),
     },
-    qualities, requiresAccount: ["stream", "lyrics", "playlists", "playlist", "liked", "recent"],
+    qualities, requiresAccount: ["stream", "lyrics", "playlists", "playlist", "liked", "recent",
+      "like", "addToPlaylist", "removeFromPlaylist"],
     resolve: (...args) => session.resolve(...args),
     lyrics: (...args) => session.lyrics(...args),
     findLyrics: (query, signal) => session.findLyrics(query, signal),

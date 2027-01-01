@@ -344,3 +344,16 @@ test("cloud reads post to a fixed path and distinguish an empty playlist from a 
   await fails(api(null, { subCode: 10003 }).library(handle, guest, "listTracks", values, signal()), "denied");
   await fails(api(null).library(handle, guest, "created", {}, signal()), "unavailable");
 });
+
+test("library writes require operation-specific success shapes and reject partial failure", async () => {
+  const body = { playlistId: "list", songId: id };
+  for (const op of ["addSong", "removeSong"] as const) {
+    expect(await api(true).library(handle, guest, op, body, signal())).toEqual({});
+    for (const value of [null, false, [], [id], { success: true }])
+      await fails(api(value).library(handle, guest, op, body, signal()), "unavailable");
+    await fails(api(true, { failData: [id] }).library(handle, guest, op, body, signal()), "denied");
+  }
+  const flag = { songId: id, isLike: true };
+  expect(await api(null).library(handle, guest, "like", flag, signal())).toEqual({});
+  await fails(api(null, { subCode: 10004 }).library(handle, guest, "like", flag, signal()), "denied");
+});

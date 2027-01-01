@@ -2,6 +2,7 @@ import { batch, signal } from "nsh";
 import { qualityRequest } from "./quality";
 import { SourceError, type Stream } from "./host/audioSource";
 import { cloudID, openID, trackSource, type Track } from "./host/media";
+import type { NetEaseCatalog } from "./catalog";
 import { CloudLibrary, type LibraryContext } from "./library";
 import { ApiError, openSong, type NetEaseApi, type OpenSong } from "./neteaseApi";
 import type { LyricDocument } from "./host/lyrics";
@@ -68,6 +69,7 @@ export class NetEaseSession {
     private readonly api: API,
     private readonly changed: (expired?: boolean) => void,
     private readonly online: () => boolean,
+    private readonly catalog?: Pick<NetEaseCatalog, "song">,
   ) {}
 
   async connect(path: string): Promise<void> {
@@ -258,7 +260,8 @@ export class NetEaseSession {
   }
 
   private cloud<T>(signal: AbortSignal, run: (lib: CloudLibrary, ctx: LibraryContext) => Promise<T>) {
-    return this.request(signal, async ({ handle, token }, child) => {
+    return this.request(signal, async (auth, child) => {
+      const { handle, token } = auth;
       if (this.status() !== "member") throw new SourceError("signIn");
       const lib = this.library;
       return run(lib, {
@@ -267,6 +270,21 @@ export class NetEaseSession {
           const data = await this.api.library(handle, token, operation, payload, child);
           this.requireOnline(child);
           return data;
+        },
+        songID: async id => {
+          this.requireOnline(child);
+          if (trackSource({ id }) !== "netease") throw new SourceError("unmatched");
+          const token = openID({ id });
+          if (token) return token;
+          const number = cloudID({ id });
+          if (!number) throw new SourceError("unmatched");
+          const cached = this.ids.get(number);
+          if (cached) return cached;
+          if (!this.catalog) throw new SourceError("unmatched");
+          const track = await this.catalog.song(number, child);
+          this.requireOnline(child);
+          if (track.id !== id) throw new SourceError("unmatched");
+          return this.identify(auth, track, child);
         },
         track: raw => {
           this.requireOnline(child);
@@ -290,6 +308,12 @@ export class NetEaseSession {
         if (this.status() === "member") this.signOut();
         else this.disconnect();
       },
+      like: ({ id, on }, signal) => this.cloud(signal, (lib, ctx) => lib.like(ctx, id, on)),
+      addToPlaylist: ({ id, trackId }, signal) => this.cloud(signal, (lib, ctx) => lib.edit(ctx, id, trackId)),
+      removeFromPlaylist: ({ id, trackId, index }, signal) => this.cloud(signal, (lib, ctx) => {
+        if (!Number.isSafeInteger(index)) throw new SourceError("format");
+        return lib.edit(ctx, id, trackId, index);
+      }),
       playlists: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.playlists(ctx, offset)),
       playlist: ({ id, offset }, signal) => this.cloud(signal, (lib, ctx) => lib.playlist(ctx, id, offset)),
       liked: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.liked(ctx, offset)),

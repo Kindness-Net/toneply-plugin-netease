@@ -9,6 +9,7 @@ const pageSize = 30;
 export interface LibraryContext {
   call(operation: LibraryOperation, payload: Row): Promise<Row>;
   track(raw: unknown): Track | undefined;
+  songID(id: string): Promise<string>;
 }
 
 function record(value: unknown) {
@@ -57,11 +58,13 @@ export class CloudLibrary {
   private cursor?: LibraryCursor;
   private readonly lists = new Map<string, CloudList>();
   private star?: string;
+  private displayed?: { list: string; ids: string[]; next: number };
 
   clear() {
     this.cursor = undefined;
     this.lists.clear();
     this.star = undefined;
+    this.displayed = undefined;
   }
 
   async profile(ctx: LibraryContext): Promise<SourceProfile> {
@@ -120,8 +123,37 @@ export class CloudLibrary {
     const data = await ctx.call("listTracks", { playlistId: id, offset: start(offset), limit: pageSize });
     if (data.id !== id) throw new SourceError("unmatched");
     const page = tracks(ctx, data.tracks, pageSize);
+    if (this.lists.get(id)?.owned && id !== this.star) {
+      const old = this.displayed;
+      const ids = offset === 0 ? [] : old?.list === id && old.next === offset ? old.ids : undefined;
+      if (ids && ids.length + page.rows.length <= 5000) {
+        ids.push(...page.rows.map(track => track.id));
+        this.displayed = { list: id, ids, next: offset + page.consumed };
+      } else this.displayed = undefined;
+    }
     return { rows: page.rows, nextOffset: offset + page.consumed,
       more: hasMore(data, page.consumed, offset, data.trackCount) };
+  }
+
+  async like(ctx: LibraryContext, id: string, on: boolean) {
+    if (typeof on !== "boolean") throw new SourceError("format");
+    const songId = await ctx.songID(id);
+    await ctx.call("like", { songId, isLike: on });
+  }
+
+  async edit(ctx: LibraryContext, id: string, trackId: string, removeAt?: number) {
+    const list = this.lists.get(id);
+    if (!list?.owned || list.fixed || id === this.star) throw new SourceError("denied");
+    const view = this.displayed;
+    if (removeAt !== undefined && (!Number.isSafeInteger(removeAt) || removeAt < 0 ||
+        view?.list !== id || view.ids[removeAt] !== trackId)) throw new SourceError("unmatched");
+    const songId = await ctx.songID(trackId);
+    // Recheck after translating a public ID. The user may have reloaded or
+    // switched lists before the platform supplied the recording identity.
+    if (this.lists.get(id) !== list || list.fixed || (removeAt !== undefined && this.displayed !== view))
+      throw new SourceError("unmatched");
+    await ctx.call(removeAt === undefined ? "addSong" : "removeSong", { playlistId: id, songId });
+    if (this.displayed?.list === id) this.displayed = undefined;
   }
 
   async liked(ctx: LibraryContext, offset: number) {

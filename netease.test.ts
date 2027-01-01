@@ -662,3 +662,51 @@ test("a logout cancels cloud work and the next account cannot resume a previous 
   await fails(actions.playlists!({ offset: first.nextOffset! }, signal()), "unavailable");
   session.disconnect();
 }));
+
+test("cloud actions use exact recordings, reject fixed lists and invalidate the displayed order after editing", () => withClock(async advance => {
+  const { session, api, actions } = await signedIn(advance);
+  const mutations: unknown[] = [];
+  api.library = async (_, token, op, data) => {
+    expect(token).toBe(member);
+    if (op === "created") return { records: [{ id: "own", name: "我的歌单" }, { id: "star", name: "红心", specialType: 5 }] };
+    if (op === "collected") return { records: [{ id: "other", name: "收藏" }] };
+    if (op === "listTracks") return { id: "own", tracks: [{ ...sampleRecord, visible: false }, sampleRecord] };
+    mutations.push([op, data]);
+    return {};
+  };
+  const form = { id: "own", trackId: openTrack.id };
+  await fails(actions.addToPlaylist!(form, signal()), "denied");
+  await actions.playlists!({ offset: 0 }, signal());
+  await actions.playlists!({ offset: 2 }, signal());
+  for (const key of ["star", "other", "unknown"])
+    await fails(actions.addToPlaylist!({ ...form, id: key }, signal()), "denied");
+  await fails(actions.like!({ id: "qqmusic:57", on: true }, signal()), "unmatched");
+  await fails(actions.like!({ id: "netease:57", on: true }, signal()), "unmatched");
+  await actions.playlist!({ id: "own", offset: 0 }, signal());
+  await fails(actions.removeFromPlaylist!({ ...form, index: 1 }, signal()), "unmatched");
+  await fails(actions.removeFromPlaylist!({ ...form, trackId: "netease-open:other", index: 0 }, signal()), "unmatched");
+  expect(mutations).toEqual([]);
+  await actions.removeFromPlaylist!({ ...form, index: 0 }, signal());
+  await fails(actions.removeFromPlaylist!({ ...form, index: 0 }, signal()), "unmatched");
+  await actions.addToPlaylist!(form, signal());
+  await actions.like!({ id: "netease:57", on: true }, signal());
+  await actions.like!({ id: openTrack.id, on: false }, signal());
+  expect(mutations).toEqual([
+    ["removeSong", { playlistId: "own", songId: id }], ["addSong", { playlistId: "own", songId: id }],
+    ["like", { songId: id, isLike: true }], ["like", { songId: id, isLike: false }],
+  ]);
+  session.disconnect();
+}));
+
+test("cloud writes cannot use guest credentials or repeat a denied change", () => withClock(async advance => {
+  const { session, api, actions } = await signedIn(advance);
+  const tokens: string[] = [];
+  api.library = async (_, token) => { tokens.push(token); throw new ApiError("denied"); };
+  const like = () => actions.like!({ id: openTrack.id, on: true }, signal());
+  await fails(like(), "denied");
+  expect(session.status()).toBe("member");
+  session.signOut();
+  await fails(like(), "signIn");
+  expect(tokens).toEqual([member]);
+  session.disconnect();
+}));

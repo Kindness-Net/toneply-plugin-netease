@@ -164,6 +164,17 @@ function business(app: string, operation: string, payload: string) {
   if (typeof payload !== "string" || payload.length > 4096 || encoder.encode(payload).length > 4096)
     fail("ERR_PROFILE_REQUEST");
   switch (operation) {
+    case "like": {
+      const { songId, isLike } = object(payload, ["songId", "isLike"]);
+      if (!opaque(songId, 256) || typeof isLike !== "boolean") fail("ERR_PROFILE_REQUEST");
+      return { songId, isLike };
+    }
+    case "addSong":
+    case "removeSong": {
+      const { songId, playlistId } = object(payload, ["songId", "playlistId"]);
+      if (!opaque(songId, 256) || !opaque(playlistId, 256)) fail("ERR_PROFILE_REQUEST");
+      return { playlistId, songIdList: [songId] };
+    }
     case "profile":
     case "star":
       return object(payload, []);
