@@ -1,5 +1,5 @@
 import type { CollectionKind, CollectionRef, Track } from "./host/media";
-import type { SourceCatalog, SourcePageRows } from "./host/source";
+import type { SourceCatalog, SourceComment, SourcePageRows } from "./host/source";
 import { matchingLabels, suggestionText } from "./suggestions";
 
 export type NetEaseLink = { kind: CollectionKind | "song"; id: number };
@@ -180,11 +180,13 @@ export class NetEaseCatalog implements SourceCatalog {
 
   private readonly pending = new Map<AbortController, number>();
   private generation = 0;
+  private readonly discussion = new Map<number, { next: number; ids: string[] }>();
 
   constructor(private readonly fetcher: Fetcher = fetch, private readonly online: () => boolean = () => true) {}
 
   cancelAll() {
     this.generation++;
+    this.discussion.clear();
     for (const [controller, timer] of this.pending) {
       clearTimeout(timer);
       controller.abort();
@@ -237,6 +239,45 @@ export class NetEaseCatalog implements SourceCatalog {
       return response.headers.get("location");
     });
     return location?.startsWith("https://") ? NetEaseCatalog.parseShare(location) : undefined;
+  }
+
+  async featured(kind: "album" | "artist", signal: AbortSignal) {
+    const data = kind === "album"
+      ? await this.get("album/new", { area: "ALL", offset: "0", limit: "12" }, signal)
+      : await this.get("artist/top", { offset: "0", limit: "12" }, signal);
+    return collections(kind === "album" ? data.albums : data.artists, kind, 12);
+  }
+
+  async comments(song: number, offset: number, signal: AbortSignal): Promise<SourcePageRows<SourceComment>> {
+    if (!positive(song) || !Number.isSafeInteger(offset) || offset < 0 || offset > 100_000) throw failure(404);
+    const generation = this.generation;
+    const data = await this.get("v1/resource/comments/R_SO_4_" + song,
+      { limit: "30", offset: String(offset) }, signal);
+    this.assertOnline(signal, generation);
+    const recent = data.comments;
+    const highlights = offset ? [] : data.hotComments ?? [];
+    if (!Array.isArray(recent) || !Array.isArray(highlights)) throw failure();
+    if (recent.length > 100 || highlights.length > 100) throw oversized();
+    const prior = this.discussion.get(song);
+    const ids = new Set(offset && prior?.next === offset ? prior.ids : []);
+    const rows: SourceComment[] = [];
+    for (const value of [...highlights, ...recent]) {
+      const item = row(value), key = positive(item.commentId);
+      const body = text(item.content, 2000);
+      if (!key || !body || ids.has(String(key)) || item.deleted || item.visible === false || item.blocked) continue;
+      const id = String(key);
+      ids.add(id);
+      rows.push({ id, text: body, author: text(row(item.user).nickname, 80) || "匿名",
+        likes: positive(item.likedCount) ?? 0, liked: item.liked === true });
+    }
+    // Pinned comments do not consume positions in the recent-comment feed.
+    const cursor = searchCursor(offset, 30, recent.length, data.more, data.total);
+    this.discussion.delete(song);
+    if (cursor.more && rows.length) {
+      this.discussion.set(song, { next: cursor.nextOffset, ids: Array.from(ids).slice(-300) });
+      if (this.discussion.size > 16) this.discussion.delete(this.discussion.keys().next().value!);
+    }
+    return { rows, ...cursor };
   }
 
   async charts(signal?: AbortSignal): Promise<CollectionRef[]> {

@@ -739,3 +739,18 @@ test("personalized picks, default FM and explicit scene selection share the memb
   await fails(session.personalized(signal()), "signIn");
   session.disconnect();
 }));
+
+test("public comments never expose or coerce an open ID and only an exact mapping is accepted", async () => {
+  const { session, api, calls } = fixture();
+  expect(await session.publicID("netease:57", signal())).toBe(57);
+  await fails(session.publicID("qqmusic:57", signal()), "unmatched");
+  await fails(session.publicID("netease-open:57", signal()), "setup");
+  expect(calls.length).toBe(0);
+  await session.connect(file);
+  api.detail = async (_, __, key) => { calls.push("mapped " + key); return key === "57" ? { originalId: 86 } : {}; };
+  expect(await session.publicID("netease-open:57", signal())).toBe(86);
+  expect(await session.publicID("netease-open:57", signal())).toBe(86);
+  await fails(session.publicID(openTrack.id, signal()), "unmatched");
+  expect(calls).toEqual(["guest h1", "mapped 57", "mapped " + id]);
+  session.disconnect();
+});

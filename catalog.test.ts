@@ -396,3 +396,24 @@ test("a foreign playlist or cancelled header cannot initiate detail requests", a
     expect(count).toBe(1);
   }
 });
+
+test("hot discussion rows are deduplicated without affecting the raw comment cursor or retaining user data", async () => {
+  const shared = { commentId: 11, content: "样例", user: { nickname: "甲", userId: "private" }, likedCount: 45 };
+  const catalog = new NetEaseCatalog(async url => {
+    const link = new URL(url);
+    expect(link.pathname).toBe("/api/v1/resource/comments/R_SO_4_57");
+    if (link.searchParams.get("offset") === "0") return json({ code: 200, hotComments: [shared],
+      comments: [shared, { ...shared, commentId: 12, deleted: true }, { ...shared, commentId: 13 }], more: true });
+    return json({ code: 200, comments: [shared, { ...shared, commentId: 14, content: "新消息" }], more: false });
+  });
+  const signal = new AbortController().signal;
+  const page = await catalog.comments(57, 0, signal);
+  expect(page).toMatchObject({ more: true, nextOffset: 3 });
+  expect(page.rows.map(item => item.id)).toEqual(["11", "13"]);
+  expect(JSON.stringify(page)).not.toContain("private");
+  const next = await catalog.comments(57, page.nextOffset!, signal);
+  expect(next.rows).toEqual([{ id: "14", author: "甲", text: "新消息", liked: false, likes: 45 }]);
+  expect(next.more).toBe(false);
+  catalog.cancelAll();
+  expect((await catalog.comments(57, 3, signal)).rows.length).toBe(2);
+});

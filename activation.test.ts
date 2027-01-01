@@ -104,7 +104,8 @@ test("each localized navigation entry reads a single public catalog feed and lab
   globalThis.fetch = async input => {
     const url = new URL(String(input));
     calls.push(url);
-    return Response.json({ code: 200, playlists: [{ id: 91, name: "来自目录", hidden: "private" }] });
+    const field = url.pathname.endsWith("/album/new") ? "albums" : url.pathname.endsWith("/artist/top") ? "artists" : "playlists";
+    return Response.json({ code: 200, [field]: [{ id: 91, name: "来自目录", hidden: "private" }] });
   };
   const cleanup = activate({
     runtime: "sources", services() { throw new Error("Unexpected service access"); },
@@ -116,7 +117,7 @@ test("each localized navigation entry reads a single public catalog feed and lab
       .toEqual([["p1.music.126.net","/","GET"],["p2.music.126.net","/","GET"]]);
     expect(typeof provider.findCover).toBe("function");
     expect(provider.shareHosts).toEqual(["music.163.com","y.music.163.com","m.music.163.com","163cn.tv"]);
-    expect(Object.keys(provider.actions!).sort()).toEqual(["addToPlaylist", "fm", "home", "like", "liked",
+    expect(Object.keys(provider.actions!).sort()).toEqual(["addToPlaylist", "comments", "fm", "home", "like", "liked",
       "playlist", "playlists", "profile", "recent", "removeFromPlaylist", "signOut", "stationNext", "stations"]);
     expect(provider.locales?.en.home).toBeDefined();
     const home = provider.actions!.home!;
@@ -138,8 +139,9 @@ test("each localized navigation entry reads a single public catalog feed and lab
     stopped.abort();
     await expect(home({}, stopped.signal)).rejects.toMatchObject({ name: "AbortError" });
     expect(await home({ page: "unknown" }, signal).then(() => true, () => false)).toBe(false);
-    expect(calls.map(url => url.searchParams.get("cat"))).toEqual(["全部", "华语", "独立", "轻音乐"]);
-    expect(calls.every(url => url.pathname === "/api/playlist/list")).toBe(true);
+    expect(calls.map(url => url.searchParams.get("cat"))).toEqual(["全部", null, null, "华语", "独立", "轻音乐"]);
+    expect(calls.map(url => url.pathname)).toEqual(["/api/playlist/list", "/api/album/new", "/api/artist/top",
+      "/api/playlist/list", "/api/playlist/list", "/api/playlist/list"]);
     cleanup();
     const count = calls.length;
     expect(await home({}, signal).then(() => true, () => false)).toBe(false);

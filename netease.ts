@@ -414,6 +414,24 @@ export class NetEaseSession {
     });
   }
 
+  async publicID(trackId: string, signal: AbortSignal): Promise<number> {
+    this.requireOnline(signal);
+    const track = { id: trackId };
+    if (trackSource(track) !== "netease") throw new SourceError("unmatched");
+    const number = cloudID(track);
+    if (number) return number;
+    const key = openID(track);
+    if (!key) throw new SourceError("unmatched");
+    return this.request(signal, async ({ handle, token }, child) => {
+      for (const [original, known] of this.ids) if (known === key) return original;
+      const data = await this.api.detail(handle, token, key, child);
+      this.requireOnline(child);
+      if (!data.originalId) throw new SourceError("unmatched");
+      this.remember(data.originalId, key);
+      return data.originalId;
+    });
+  }
+
   async findLyrics(query: MediaQuery, signal: AbortSignal) {
     if (!this.online() || !this.auth) return;
     return this.request(signal, async ({ handle, token }, child) => {

@@ -9,6 +9,8 @@ import { accountSettings } from "./Settings";
 
 const key = "netease";
 const pages = [
+  { id: "albums", title: "新碟上架" },
+  { id: "artists", title: "热门歌手" },
   { id: "mandarin", title: "华语" },
   { id: "indie", title: "独立" },
   { id: "easy", title: "轻音乐" },
@@ -28,13 +30,14 @@ export default function activate(api: SourceHost) {
   const unregister = api.register({
     runtime: "sources", key, name: "网易云音乐", shareHosts, catalog, deactivate,
     get pages() { return session.status() === "member" ? memberPages : pages; },
-    description: "可浏览公开曲库。在线播放和歌词需要开放平台授权。",
+    description: "发现新碟、歌手与评论。连接后可选择播放音质和匹配歌词，个人账号还支持云端歌单、红心歌曲与私人漫游。",
     categories: ["全部", "华语", "流行", "独立", "轻音乐", "摇滚", "民谣", "电子", "爵士", "古典", "日语", "欧美"],
     locales: { en: {
       name: "NetEase Cloud Music", home: "NetEase picks", "热门歌单": "Popular playlists",
       "标准 · 128 kbps": "Standard · 128 kbps", "较高 · 192 kbps": "High · 192 kbps",
       "极高 · 320 kbps": "Very high · 320 kbps", "无损": "Lossless", "高清臻音": "Enhanced audio",
       "超清母带": "Studio master", "沉浸环绕声": "Immersive surround", "臻音全景声": "Vivid audio",
+      "page.albums": "New releases", "page.artists": "Top artists", "新碟上架": "New releases", "热门歌手": "Top artists",
       "page.personal": "Made for you", "私人定制": "Made for you", "为你推荐": "Recommended for you",
       "page.mandarin": "Chinese music", "page.indie": "Indie", "page.easy": "Easy listening",
       "华语": "Chinese music", "独立": "Indie", "轻音乐": "Easy listening",
@@ -49,11 +52,17 @@ export default function activate(api: SourceHost) {
     },
     actions: {
       ...session.libraryActions(),
+      async comments({ trackId, offset }, signal) {
+        const number = await session.publicID(trackId, signal);
+        return catalog.comments(number, offset, signal);
+      },
       async home({ page }, signal) {
         if (page === "personal") return session.personalized(signal);
         const section = pages.find(item => item.id === page);
         if (page !== undefined && !section) throw new CatalogError("missing", "此栏目不存在。");
-        const lists = await catalog.recommendations(12, section?.title, signal);
+        const lists = page === "albums" ? await catalog.featured("album", signal)
+          : page === "artists" ? await catalog.featured("artist", signal)
+          : await catalog.recommendations(12, section?.title, signal);
         return { title: section?.title ?? "网易云精选", sections: [{ title: section?.title ?? "热门歌单", lists }] };
       },
     },
