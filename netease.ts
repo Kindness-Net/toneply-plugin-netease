@@ -1,9 +1,9 @@
 import { batch, signal } from "nsh";
 import { SourceError, type Stream } from "./host/audioSource";
-import { cloudLyrics } from "./cloudLyrics";
-import { cloudID, openID, type Track } from "./host/media";
+import { cloudID, openID, trackSource, type Track } from "./host/media";
 import { ApiError, type NetEaseApi, type OpenSong } from "./neteaseApi";
 import type { LyricDocument } from "./host/lyrics";
+import type { SourcePageRows } from "./host/source";
 
 type API = Pick<NetEaseApi, "guest" | "qr" | "poll" | "search" | "detail" | "stream" | "lyrics">;
 type Access = { open(path: string): Promise<string>; close(handle: string): void; qr(text: string): string };
@@ -251,12 +251,12 @@ export class NetEaseSession {
     }
   }
 
-  async search(keyword: string, offset: number, limit: number, signal: AbortSignal): Promise<Track[]> {
+  async search(keyword: string, offset: number, limit: number, signal: AbortSignal): Promise<SourcePageRows<Track>> {
     return this.request(signal, async ({ handle, token }, request) => {
-      const songs = await this.api.search(handle, token, keyword, offset, limit, request);
+      const { rows: songs, nextOffset, more } = await this.api.search(handle, token, keyword, offset, limit, request);
       this.requireOnline(request);
       for (const song of songs) if (song.originalId) this.remember(song.originalId, song.id);
-      return songs.map(project);
+      return { rows: songs.map(project), nextOffset, more };
     });
   }
 
@@ -269,7 +269,7 @@ export class NetEaseSession {
   private async lookup(auth: Session, track: Track, publicID: number, request: AbortSignal) {
     const { handle, token } = auth;
     const query = (track.title + " " + track.artist).trim().slice(0, 256);
-    const songs = await this.api.search(handle, token, query, 0, 20, request);
+    const { rows: songs } = await this.api.search(handle, token, query, 0, 20, request);
     this.requireOnline(request);
     const exact = songs.find(song => song.originalId === publicID);
     if (exact) return this.remember(publicID, exact.id);
@@ -286,6 +286,9 @@ export class NetEaseSession {
   }
 
   private async identify(auth: Session, track: Track, signal: AbortSignal): Promise<string> {
+    // The same number (or opaque token) may identify an unrelated recording
+    // in another enabled source. Check ownership before consulting this cache.
+    if (trackSource(track) !== "netease") throw new SourceError("unmatched");
     const open = openID(track);
     if (open) return open;
     const publicID = cloudID(track);
@@ -322,8 +325,9 @@ export class NetEaseSession {
     }
   }
 
-  resolve(track: Track, signal: AbortSignal): Promise<Stream> {
+  resolve(track: Track, signal: AbortSignal, quality?: string): Promise<Stream> {
     return this.request(signal, async (auth, request) => {
+      if (quality !== undefined) throw new SourceError("unavailable");
       const id = await this.identify(auth, track, request);
       this.requireOnline(request);
       return this.api.stream(auth.handle, auth.token, id, request);
@@ -331,9 +335,7 @@ export class NetEaseSession {
   }
 
   async lyrics(track: Track, signal: AbortSignal): Promise<LyricDocument | undefined> {
-    const id = cloudID(track);
-    if (!this.online()) return;
-    if (!this.auth) return id ? cloudLyrics(id, signal) : undefined;
+    if (!this.online() || !this.auth) return;
     return this.request(signal, async (auth, request) => {
       const key = await this.identify(auth, track, request);
       this.requireOnline(request);

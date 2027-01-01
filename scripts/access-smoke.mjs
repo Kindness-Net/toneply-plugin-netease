@@ -66,7 +66,7 @@ function probe() {
   for (const dir of ["assets", "host", "tests"]) mkdirSync(join(app, dir), { recursive: true });
   const sources = [
     "tsconfig.json", "tests/AccessProbe.tsx",
-    ...["netease", "neteaseApi", "neteaseAccess", "neteaseSigner", "qr", "authorizedFile", "catalog", "cloudLyrics"]
+    ...["netease", "neteaseApi", "neteaseAccess", "neteaseSigner", "qr", "authorizedFile", "catalog", "suggestions"]
       .map(name => name + ".ts"),
     "host/audioSource.ts", "host/lyrics.ts", "host/media.ts", "host/source.ts",
   ];

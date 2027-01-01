@@ -69,7 +69,7 @@ function fixture() {
     guest: async handle => { calls.push("guest " + handle); return guest; },
     qr: async (_, token) => { calls.push("qr " + token); return qr; },
     poll: async (_, token, key) => { calls.push("poll " + token + " " + key); return { status: 803, token: member }; },
-    search: async () => { calls.push("search"); return [song(id, { originalId: 57 })]; },
+    search: async () => { calls.push("search"); return { rows: [song(id, { originalId: 57 })] }; },
     detail: async (_, __, key) => { calls.push("detail " + key); return {}; },
     stream: async (_, token, key) => { calls.push("stream " + token + " " + key); return stream; },
     lyrics: async (_, token, key) => { calls.push("lyrics " + token + " " + key); return document; },
@@ -387,9 +387,11 @@ test("search projects only stable metadata and shares verified IDs until the pro
   const requests: unknown[][] = [];
   api.search = async (handle, token, query, offset, limit) => {
     requests.push([handle, token, query, offset, limit]);
-    return [song(id, { originalId: 57, artwork })];
+    return { rows: [song(id, { originalId: 57, artwork })], nextOffset: 15, more: true };
   };
-  const tracks = await session.search("模拟", 10, 5, signal());
+  const { rows: tracks, more, nextOffset } = await session.search("模拟", 10, 5, signal());
+  expect(more).toBe(true);
+  expect(nextOffset).toBe(15);
   expect(tracks).toEqual([{ ...openTrack, artwork }]);
   expect(await session.resolve(tracks[0], signal())).toEqual(stream);
   expect(await session.resolve(publicTrack, signal())).toEqual(stream);
@@ -397,7 +399,7 @@ test("search projects only stable metadata and shares verified IDs until the pro
   expect(requests).toEqual([["h1", guest, "模拟", 10, 5]]);
   expect(calls).toContain("lyrics " + guest + " " + id);
   await session.connect("replacement");
-  api.search = async () => [song("other", { originalId: 57 })];
+  api.search = async () => ({ rows: [song("other", { originalId: 57 })] });
   await session.resolve(publicTrack, signal());
   expect(calls.at(-1)).toBe("stream " + guest + " other");
 });
@@ -405,9 +407,9 @@ test("search projects only stable metadata and shares verified IDs until the pro
 test("public links prefer verified original IDs and never use a title as authorization", async () => {
   const { session, api, calls } = fixture();
   await session.connect(file);
-  api.search = async () => [
+  api.search = async () => ({ rows: [
     song("similar"), song("wrong", { originalId: 99 }), song("confirmed", { originalId: 57 }),
-  ];
+  ] });
   await session.resolve(publicTrack, signal());
   expect(calls).toEqual(["guest h1", "stream " + guest + " confirmed"]);
   for (const bad of ["local:1", "netease-open:", "netease-open:bad key", "netease:0"]) {
@@ -419,10 +421,10 @@ test("public links prefer verified original IDs and never use a title as authori
 test("missing original IDs need an exact detail match among at most three same-title candidates", async () => {
   const { session, api, calls } = fixture();
   await session.connect(file);
-  api.search = async () => [
+  api.search = async () => ({ rows: [
     song("wrong-title", { title: "另一版本" }), song("known-other", { originalId: 2 }),
     song("other-artist", { artist: "乙" }), song("one"), song("two"), song("three"), song("four"),
-  ];
+  ] });
   await fails(session.resolve(publicTrack, signal()), "unmatched");
   expect(calls).toEqual(["guest h1", "detail one", "detail two", "detail three"]);
   api.detail = async (_, __, key) => ({ originalId: key === "two" ? 57 : 999 });
@@ -435,7 +437,7 @@ test("audio and text share an identity lookup but cancelling one does not cancel
   await session.connect(file);
   const query = deferred<OpenSong[]>(), play = new AbortController();
   const signals: AbortSignal[] = [];
-  api.search = (_, __, ___, _o, _l, stop) => { signals.push(stop); return query.promise; };
+  api.search = (_, __, ___, _o, _l, stop) => { signals.push(stop); return query.promise.then(rows => ({ rows })); };
   const audio = fails(session.resolve(publicTrack, play.signal), "abort");
   const text = session.lyrics(publicTrack, signal());
   play.abort(leak);
@@ -452,11 +454,11 @@ test("the last cancellation frees an in-flight lookup and its late reply cannot 
   await session.connect(file);
   const query = deferred<OpenSong[]>(), stop = new AbortController();
   let waiting: AbortSignal | undefined;
-  api.search = (_, __, ___, _o, _l, request) => { waiting = request; return query.promise; };
+  api.search = (_, __, ___, _o, _l, request) => { waiting = request; return query.promise.then(rows => ({ rows })); };
   const old = fails(session.resolve(publicTrack, stop.signal), "abort");
   stop.abort(leak);
   expect(waiting?.aborted).toBe(true);
-  api.search = async () => [song("current", { originalId: 57 })];
+  api.search = async () => ({ rows: [song("current", { originalId: 57 })] });
   await session.resolve(publicTrack, signal());
   query.resolve([song("obsolete", { originalId: 57 })]);
   await old;
@@ -469,7 +471,7 @@ test("going offline during identity search prevents a subsequent request for aud
     const { session, api, calls, net } = fixture();
     await session.connect(file);
     const reply = deferred<OpenSong[]>();
-    api.search = () => reply.promise;
+    api.search = () => reply.promise.then(rows => ({ rows }));
     const result = fails(session[action](publicTrack, signal()), "offline");
     await turn();
     net.online = false;
@@ -510,4 +512,21 @@ test("unexpected search and stream errors cannot expose credentials, paths or pr
   await fails(session.resolve(openTrack, signal()), "network");
   sanitized(session.notice());
   expect(session.status()).toBe("guest");
+});
+
+test("foreign public and opaque IDs cannot use NetEase's cached matches or authorization", async () => {
+  const { session, calls } = fixture();
+  expect(await session.lyrics(publicTrack, signal())).toBeUndefined();
+  await session.connect(file);
+  await session.search("模拟", 0, 5, signal());
+  for (const foreign of ["qqmusic:57", "kugou:57", "qqmusic-open:" + id, "neteasex-open:" + id]) {
+    const track = { ...publicTrack, id: foreign };
+    await fails(session.resolve(track, signal()), "unmatched");
+    await fails(session.lyrics(track, signal()), "unmatched");
+  }
+  await fails(session.resolve(publicTrack, signal(), "lossless"), "unavailable");
+  expect(calls).toEqual(["guest h1", "search"]);
+  session.disconnect();
+  expect(await session.lyrics(publicTrack, signal())).toBeUndefined();
+  expect(calls).toEqual(["guest h1", "search"]);
 });

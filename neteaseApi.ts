@@ -1,4 +1,5 @@
-import { NetEaseCatalog } from "./catalog";
+import { NetEaseCatalog, searchCursor } from "./catalog";
+import type { SourcePageRows } from "./host/source";
 import { LyricDocument } from "./host/lyrics";
 
 export type ApiReason = "denied" | "signIn" | "network" | "expired" | "format" | "unavailable" | "limit";
@@ -312,7 +313,7 @@ export class NetEaseApi {
   }
 
   async search(handle: string, token: string, keyword: string, offset: number, limit: number,
-    signal: AbortSignal): Promise<OpenSong[]> {
+    signal: AbortSignal): Promise<SourcePageRows<OpenSong>> {
     active(signal);
     if (typeof keyword !== "string" || !keyword || keyword !== keyword.trim() || keyword.length > 1024 ||
         /[\x00-\x1f\x7f-\x9f\uD800-\uDFFF]/u.test(keyword) || new TextEncoder().encode(keyword).length > 1024 ||
@@ -321,12 +322,16 @@ export class NetEaseApi {
     const data = await this.call(handle, token, "search", { keyword, limit, offset }, signal);
     if (!Array.isArray(data.records)) fail("format");
     const songs: OpenSong[] = [];
+    let consumed = 0;
     for (const value of data.records) {
+      consumed++;
       const song = project(value);
       if (song) songs.push(song);
       if (songs.length === limit) break;
     }
-    return songs;
+    const cursor = searchCursor(offset, limit, consumed, data.hasMore, data.total);
+    if (consumed < data.records.length) cursor.more = true;
+    return { rows: songs, ...cursor };
   }
 
   private async song(operation: "detail" | "stream" | "lyrics", handle: string, token: string, id: string,

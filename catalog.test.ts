@@ -1,10 +1,11 @@
 import { expect, test } from "nsh/test";
+import { matchingLabels, suggestionText } from "./suggestions";
 import { NetEaseCatalog } from "./catalog";
 import type { CollectionRef, Track } from "./host/media";
 
 const art = "https://p1.music.126.net/cover==/42.jpg";
 const collection: CollectionRef = {
-  id: 9_101_001_002, kind: "playlist", title: "收藏", subtitle: "", count: 600,
+  source: "netease", id: 9_101_001_002, kind: "playlist", title: "收藏", subtitle: "", count: 600,
 };
 const song = {
   id: 3_487_654_321, name: "测试曲目", artists: [{ id: 12, name: "甲" }, { id: 13, name: "乙" }],
@@ -147,8 +148,8 @@ test("NetEase projects album and artist headers without carrying private or stre
     await catalog.songs({ ...collection, id, kind }, undefined, item => details.push(item));
   }
   expect(details).toEqual([
-    { kind: "album", id: 6, title: "藏在雨里", subtitle: "歌手乙", count: 12, artwork: art },
-    { kind: "artist", id: 17, title: "歌手甲", subtitle: "382 首单曲", count: 382, artwork: art },
+    { source: "netease", kind: "album", id: 6, title: "藏在雨里", subtitle: "歌手乙", count: 12, artwork: art },
+    { source: "netease", kind: "artist", id: 17, title: "歌手甲", subtitle: "382 首单曲", count: 382, artwork: art },
   ]);
 });
 
@@ -162,7 +163,7 @@ test("NetEase batches missing covers, preserves order and does not replace searc
     return json({ code: 200, songs: [{ ...song, id: 2 }, { ...song, id: 1 }] });
   });
   let firstPage: Track[] = [];
-  const found = await catalog.searchSongs(" 音乐 & + ?= ", 25, 25, undefined, rows => {
+  const { rows: found } = await catalog.searchSongs(" 音乐 & + ?= ", 25, 25, undefined, rows => {
     expect(requests.length).toBe(1);
     firstPage = rows;
   });
@@ -180,7 +181,7 @@ test("NetEase keeps successful search rows when optional cover lookup fails", as
   const catalog = new NetEaseCatalog(async url =>
     url.includes("/search/") ? json({ code: 200, result: { songs: [{ id: 1, name: "无封面" }] } })
       : new Response(null, { status: 429 }));
-  expect((await catalog.searchSongs("示例"))[0]).toMatchObject({ id: "netease:1", title: "无封面" });
+  expect((await catalog.searchSongs("示例")).rows[0]).toMatchObject({ id: "netease:1", title: "无封面" });
 });
 
 test("NetEase scopes searches by collection type and avoids network for blank queries", async () => {
@@ -193,11 +194,11 @@ test("NetEase scopes searches by collection type and avoids network for blank qu
       playlists: [{ id: 3, name: "歌单", trackCount: 55 }],
     } });
   });
-  expect(await catalog.searchSongs("   ")).toEqual([]);
-  expect(await catalog.searchCollections("", "artist")).toEqual([]);
-  expect((await catalog.searchCollections("甲", "album"))[0]).toMatchObject({ kind: "album", subtitle: "甲", count: 8 });
-  expect((await catalog.searchCollections("乙", "artist"))[0]).toMatchObject({ kind: "artist", count: 46 });
-  expect((await catalog.searchCollections("歌单", "playlist"))[0]).toMatchObject({ kind: "playlist", count: 55 });
+  expect(await catalog.searchSongs("   ")).toEqual({ rows: [], nextOffset: 0, more: false });
+  expect(await catalog.searchCollections("", "artist")).toEqual({ rows: [], nextOffset: 0, more: false });
+  expect((await catalog.searchCollections("甲", "album")).rows[0]).toMatchObject({ kind: "album", subtitle: "甲", count: 8 });
+  expect((await catalog.searchCollections("乙", "artist")).rows[0]).toMatchObject({ kind: "artist", count: 46 });
+  expect((await catalog.searchCollections("歌单", "playlist")).rows[0]).toMatchObject({ kind: "playlist", count: 55 });
   expect(types).toEqual(["10", "100", "1000"]);
 });
 
@@ -207,7 +208,7 @@ test("NetEase consumes bounded search pages even if a service ignores the reques
     queries.push(new URL(url).searchParams);
     return json({ code: 200, result: { songs: [song, song, song] } });
   });
-  expect((await catalog.searchSongs("测试", -1, 2)).length).toBe(2);
+  expect((await catalog.searchSongs("测试", -1, 2)).rows.length).toBe(2);
   expect(queries[0].get("offset")).toBe("0");
   await catalog.searchSongs("测试", 100, 10_000);
   expect(queries[1].get("limit")).toBe("100");
@@ -278,4 +279,88 @@ test("projects chart leaders from the same response without copying provider fie
   const lists = await client.charts();
   expect(lists.map(l => l.leader)).toEqual(["示例曲目 · 歌手", undefined, "作品"]);
   expect(JSON.stringify(lists)).not.toContain("hidden");
+});
+
+test("suggestions rank matching titles, credits and albums in one bounded anonymous request", async () => {
+  const calls: URL[] = [];
+  const catalog = new NetEaseCatalog(async url => {
+    calls.push(new URL(url));
+    return json({ code: 200, result: { songs: [
+      { id: 1, name: "听见春天", artists: [{ name: "甲" }] },
+      { id: 2, name: "无关曲目", artists: [{ name: "春" }], album: { name: "春色" } },
+      { id: 3, name: "春色", mp3Url: "https://invalid.example", lyric: "不应出现" },
+      { id: 4, name: "https://invalid.example/春", artists: [{ name: "秋" }] },
+    ] } });
+  });
+  const signal = new AbortController().signal;
+  expect(await catalog.suggest(" 春 ", signal)).toEqual(["春", "春色", "听见春天"]);
+  expect(calls.length).toBe(1);
+  expect(calls[0].pathname).toBe("/api/search/get");
+  expect(calls[0].searchParams.get("s")).toBe("春");
+  expect(calls[0].searchParams.get("limit")).toBe("8");
+  expect(await catalog.suggest("甲  春", signal)).toEqual(["听见春天 甲"]);
+  for (const query of ["", "  ", "分享 https://music.163.com/song?id=1", "长".repeat(129)]) {
+    expect(await catalog.suggest(query, signal)).toEqual([]);
+  }
+  const cancelled = new AbortController();
+  cancelled.abort();
+  await expect(catalog.suggest("春", cancelled.signal)).rejects.toMatchObject({ name: "AbortError" });
+  expect(calls.length).toBe(2);
+});
+
+test("search cursors count hidden rows, preserve short pages and survive unavailable covers", async () => {
+  const offsets: string[] = [];
+  const catalog = new NetEaseCatalog(async url => {
+    const address = new URL(url);
+    if (address.pathname === "/api/song/detail/") return new Response(null, { status: 429 });
+    const params = address.searchParams;
+    offsets.push(params.get("offset")!);
+    if (params.get("type") === "10") {
+      return json({ code: 200, result: { albums: [{ id: 9, name: "专辑" }, null], albumCount: 5 } });
+    }
+    const first = params.get("offset") === "0";
+    return json({ code: 200, result: first
+      ? { songs: [null, { id: 1, name: "开头" }, { id: 0, name: "无效" }], hasMore: true }
+      : { songs: [song], hasMore: false, songCount: 1000 } });
+  });
+  let preview: Track[] = [];
+  const first = await catalog.searchSongs("开头", 0, 30, undefined, rows => { preview = rows; });
+  expect(first.rows).toEqual(preview);
+  expect(first.rows.map(item => item.id)).toEqual(["netease:1"]);
+  expect(first).toMatchObject({ nextOffset: 3, more: true });
+  const last = await catalog.searchSongs("开头", first.nextOffset, 30);
+  expect(last).toMatchObject({ nextOffset: 4, more: false });
+  expect(last.rows[0].id).toBe("netease:" + song.id);
+  const albums = await catalog.searchCollections("测", "album", 2, 30);
+  expect(albums).toMatchObject({ nextOffset: 4, more: true });
+  expect(albums.rows.length).toBe(1);
+  expect(albums.rows[0].source).toBe("netease");
+  expect(offsets).toEqual(["0", "3", "2"]);
+});
+
+test("foreign collections never start I/O and deactivation invalidates old callbacks before re-enable", async () => {
+  let calls = 0;
+  const catalog = new NetEaseCatalog(async () => {
+    calls++;
+    return json({ code: 200, list: [], result: { songs: [{ id: 7, name: "未配图" }] } });
+  });
+  for (const source of ["qqmusic", "kugou", ""]) {
+    await expect(catalog.songs({ ...collection, source })).rejects.toMatchObject({ code: "missing" });
+  }
+  expect(calls).toBe(0);
+  await expect(catalog.searchSongs("歌", 0, 30, undefined, () => catalog.cancelAll()))
+    .rejects.toMatchObject({ code: "offline" });
+  expect(calls).toBe(1);
+  expect(await catalog.charts()).toEqual([]);
+  expect(calls).toBe(2);
+});
+
+test("completions deduplicate width and case variants, bound output and reject non-search text", () => {
+  const labels = ["x-ray", "Ｘ", "X", "x", "demo x", "unrelated", "x 2", "x 3", "x 4", "x 5", "x 6"];
+  expect(matchingLabels("x", labels.map(label => [label]))).toEqual(["Ｘ", "x-ray", "x 2", "x 3", "x 4", "x 5"]);
+  expect(matchingLabels("x", [["x"], ["X"]])).toEqual(["x"]);
+  for (const value of ["//test.invalid", "https：／／test.invalid/path", "data:text/plain,secret",
+    "file:/private", "mailto:example", "abc\u202eprivate", "<tag>"]) {
+    expect(suggestionText(value)).toBe("");
+  }
 });

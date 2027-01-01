@@ -1,8 +1,26 @@
 import type { Track } from "./media";
 
 export type Excerpt = { start: number; end: number };
-export type Stream = { url: string; preview?: Excerpt };
-export type StreamResolver = (track: Track, signal: AbortSignal) => Promise<Stream>;
+/** Facts supplied by the source for this rendition, never inferred from a URL. */
+export type StreamInfo = {
+  quality?: string;
+  format?: string;
+  /** Bits per second. */
+  bitrate?: number;
+  /** Samples per second. */
+  sampleRate?: number;
+  bitDepth?: number;
+  /** Expiry of this media URL in Unix milliseconds, independent of account expiry. */
+  expiresAt?: number;
+  /** An unseekable live stream. Cannot be combined with a preview. */
+  live?: boolean;
+};
+export type Stream = StreamInfo & {
+  url: string;
+  /** The source must deliver an already clipped excerpt, in absolute song seconds. */
+  preview?: Excerpt;
+};
+export type StreamResolver = (track: Track, signal: AbortSignal, quality?: string) => Promise<Stream>;
 
 // Only these states can reach playback UI. Never propagate a URL, server
 // response, device profile, request body or account token through an error.

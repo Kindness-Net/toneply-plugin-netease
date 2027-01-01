@@ -3,25 +3,35 @@
 set -eu
 cd "$(dirname "$0")/.."
 umask 077
+case "${1-}" in
+  --discovery) discovery=true; budget=15000 ;;
+  "") discovery=false; budget=105000 ;;
+  *) echo "Usage: sh scripts/metadata.sh [--discovery]" >&2; exit 2 ;;
+esac
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$work/scripts"
 cp scripts/Metadata.tsx "$work/scripts/"
-cp nsh.json tsconfig.json Plugin.tsx Settings.tsx authorizedFile.ts catalog.ts cloudLyrics.ts netease.ts neteaseAccess.ts neteaseApi.ts neteaseSigner.ts qr.ts "$work/"
+cp nsh.json tsconfig.json Plugin.tsx Settings.tsx authorizedFile.ts catalog.ts suggestions.ts netease.ts neteaseAccess.ts neteaseApi.ts neteaseSigner.ts qr.ts "$work/"
 mkdir "$work/host"
 cp host/source.ts host/media.ts host/audioSource.ts host/lyrics.ts "$work/host/"
-cat > "$work/metadata.test.ts" <<'TS'
+cat > "$work/Probe.tsx" <<TS
+import { mount } from "nsh";
+import { App } from "./scripts/Metadata";
+mount(() => <App discoveryOnly={$discovery} />);
+TS
+cat > "$work/metadata.test.ts" <<TS
 import { expect, open, test } from "nsh/test";
 
-test("read public metadata and round-trip official share links", async () => {
-  const app = await open("./scripts/Metadata.tsx", { network: "live" });
-  await app.waitUntil(() => !app.shows("text:loading"), { timeout: 105000 });
+test("read public metadata without playing or opening media", async () => {
+  const app = await open("./Probe.tsx", { network: "live" });
+  await app.waitUntil(() => !app.shows("text:loading"), { timeout: $budget });
   const result = app.texts().join(" ");
   console.log(result);
   expect(result.startsWith("PASS ")).toBe(true);
   expect(app.audio().length).toBe(0);
   expect(app.openedUrls().length).toBe(0);
-}, 110000);
+}, $budget + 5000);
 TS
 (cd "$work" && nsh --offline test metadata.test.ts)

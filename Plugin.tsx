@@ -1,24 +1,61 @@
 import type { SourceHost } from "./host/source";
-import { NetEaseCatalog } from "./catalog";
+import { CatalogError, NetEaseCatalog, shareHosts } from "./catalog";
 import { NetEaseSession } from "./netease";
 import { NetEaseApi } from "./neteaseApi";
 import { createAccess } from "./neteaseAccess";
 import { accountSettings } from "./Settings";
 
 const key = "netease";
+const pages = [
+  { id: "mandarin", title: "华语" },
+  { id: "indie", title: "独立" },
+  { id: "easy", title: "轻音乐" },
+] as const;
+
 export default function activate(api: SourceHost) {
-  const access = createAccess();
+  if (api.runtime !== "sources") throw new Error("请使用支持多音源的 Toneply 客户端。");
   let active = true;
-  const account = new NetEaseSession(access, new NetEaseApi(access),
-    expired => { if (active) api.changed(key, expired); }, () => active && api.online(key));
+  const online = () => active && api.online(key);
+  const catalog = new NetEaseCatalog(fetch, online);
+  const access = createAccess();
+  const session = new NetEaseSession(access, new NetEaseApi(access),
+    expired => { if (active) api.changed(key, expired); }, online);
+  const deactivate = () => { catalog.cancelAll(); session.disconnect(); };
   const unregister = api.register({
-    key, name: "网易云音乐", playback: "native", externalLinks: true,
-    description: "可浏览公开曲库。在线播放需要开放平台授权。",
+    runtime: "sources", key, name: "网易云音乐", shareHosts, catalog, pages, deactivate,
+    description: "可浏览公开曲库。在线播放和歌词需要开放平台授权。",
     categories: ["全部", "华语", "流行", "独立", "轻音乐", "摇滚", "民谣", "电子", "爵士", "古典", "日语", "欧美"],
-    catalog: new NetEaseCatalog(), account,
+    locales: { en: {
+      name: "NetEase Cloud Music", home: "NetEase picks", "热门歌单": "Popular playlists",
+      "page.mandarin": "Chinese music", "page.indie": "Indie", "page.easy": "Easy listening",
+      "华语": "Chinese music", "独立": "Indie", "轻音乐": "Easy listening",
+    } },
+    actions: {
+      async home({ page }, signal) {
+        const section = pages.find(item => item.id === page);
+        if (page !== undefined && !section) throw new CatalogError("missing", "此栏目不存在。");
+        const lists = await catalog.recommendations(12, section?.title, signal);
+        return { title: section?.title ?? "网易云精选", sections: [{ title: section?.title ?? "热门歌单", lists }] };
+      },
+    },
+    // Only expose account controls here. The shared connected() reader uses
+    // this.status(), all stateful calls run on their own activation's session.
+    account: {
+      status: () => session.status(), connected: session.connected,
+      disconnect: () => session.disconnect(), cancelScan: () => session.cancelScan(),
+      search: (...args) => session.search(...args),
+    },
+    requiresAccount: ["stream", "lyrics"],
+    resolve: (...args) => session.resolve(...args),
+    lyrics: (...args) => session.lyrics(...args),
     artwork: (src, pixels) => src + "?param=" + pixels + "y" + pixels,
-    url: (kind, id) => "https://music.163.com/" + kind + "?id=" + id,
-    settings: kit => accountSettings(api, account, kit),
+    url: (kind, id) => Number.isSafeInteger(id) && id > 0 ? "https://music.163.com/" + kind + "?id=" + id : undefined,
+    settings: kit => accountSettings(api, session, kit),
   });
-  return () => { active = false; unregister(); };
+  return () => {
+    if (!active) return;
+    active = false;
+    deactivate();
+    unregister();
+  };
 }

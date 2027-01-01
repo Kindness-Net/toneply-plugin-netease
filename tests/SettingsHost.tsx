@@ -21,6 +21,7 @@ function App() {
   const online = signal(true);
   let plugin!: MusicSource;
   const uninstall = activate({
+    runtime: "sources", services() { throw new Error("Unexpected service access"); },
     register(source) {
       plugin = source;
       return () => source.account?.disconnect();

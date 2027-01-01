@@ -42,10 +42,10 @@ test("all seven OpenAPI calls sign just their own payload and post only the enco
   expect(await a.guest(handle, s)).toBe(guest);
   expect(await a.qr(handle, guest, s)).toEqual({ key, url: "https://163cn.tv/test" });
   expect(await a.poll(handle, guest, key, s)).toEqual({ status: 803, token: "test-new", expiresIn: 90 });
-  expect(await a.search(handle, guest, "测 & 试", 8, 4, s)).toEqual([{
+  expect(await a.search(handle, guest, "测 & 试", 8, 4, s)).toEqual({ nextOffset: 9, more: false, rows: [{
     id, originalId: 49, title: "条目甲", artist: "甲 / 乙", album: "合集", duration: 75.25,
     artwork: "https://p1.music.126.net/test.png", playable: true,
-  }]);
+  }] });
   expect(await a.detail(handle, guest, id, s)).toEqual({ originalId: 49 });
   expect(await a.stream(handle, guest, id, s)).toEqual({ url: link });
   const lyrics = await a.lyrics(handle, guest, id, s);
@@ -128,7 +128,9 @@ test("search strips undeclared fields and refuses hidden songs and numeric subst
       artists: [{ name: "隐藏", visible: false }, { name: "甲" }], playFlag: false, url: "PRIVATE" },
     { ...entry, id: "x".repeat(256), playFlag: undefined }, entry,
   ];
-  const songs = await api({ records }).search(handle, guest, "测", 0, 2, signal());
+  const { rows: songs, nextOffset, more } = await api({ records }).search(handle, guest, "测", 0, 2, signal());
+  expect(nextOffset).toBe(9);
+  expect(more).toBe(true);
   expect(songs.length).toBe(2);
   expect(songs[0]).toEqual({ id: "001", title: "条目甲", artist: "甲", album: "合集", duration: 75.25, playable: false });
   expect(songs[1].id).toBe("x".repeat(256));

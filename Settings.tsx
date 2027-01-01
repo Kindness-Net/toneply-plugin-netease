@@ -80,7 +80,7 @@ export function accountSettings(api: SourceHost, music: NetEaseSession, kit: Set
       </View>
     </If>
     <Text style={{ fontSize: 12, lineHeight: 18, color: c().dim, paddingHorizontal: 15, paddingBottom: 11 }}>
-      授权仅在本次运行中有效。断开、切换来源或退出时会清除凭证。
+      授权仅在本次运行中有效。断开、停用此来源或退出时会清除凭证。
     </Text>
   </>;
 }

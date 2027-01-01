@@ -1,18 +1,21 @@
 import type { CollectionKind, CollectionRef, Track } from "./host/media";
+import type { SourceCatalog, SourcePageRows } from "./host/source";
+import { matchingLabels, suggestionText } from "./suggestions";
 
 export type NetEaseLink = { kind: CollectionKind | "song"; id: number };
 type Row = Record<string, unknown>;
 type Fetcher = (url: string, options: RequestInit) => Promise<Response>;
 
 const origin = "https://music.163.com";
+export const shareHosts = ["music.163.com", "y.music.163.com", "m.music.163.com", "163cn.tv"] as const;
 const pageSize = 100;
 const maxBytes = 4 * 1024 * 1024;
 const maxRows = 5_000;
 const searchTypes = { song: 1, album: 10, artist: 100, playlist: 1000 };
-const searchFields = { album: "albums", artist: "artists", playlist: "playlists" };
+const searchFields = { song: "songs", album: "albums", artist: "artists", playlist: "playlists" };
 
 export class CatalogError extends Error {
-  readonly code: "network" | "timeout" | "missing" | "restricted" | "busy" | "invalid" | "size";
+  readonly code: "network" | "timeout" | "missing" | "restricted" | "busy" | "invalid" | "size" | "offline";
 
   constructor(code: CatalogError["code"], message: string) {
     super(message);
@@ -40,13 +43,22 @@ function row(value: unknown): Row {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 }
 
-function text(value: unknown): string {
-  return typeof value === "string" ? value.trim().replace(/[\u0000-\u001f\u007f]+/g, " ").slice(0, 512) : "";
+function text(value: unknown, limit = 500): string {
+  return typeof value === "string" ? value.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]+/g, " ")
+    .trim().slice(0, limit) : "";
 }
 
 function positive(value: unknown): number | undefined {
   const n = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
   return typeof n === "number" && Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+// Offsets count raw records, including entries omitted from the public view.
+export function searchCursor(start: number, size: number, consumed: number, more: unknown, total: unknown) {
+  const nextOffset = start + consumed;
+  const count = total === 0 || total === "0" ? 0 : positive(total);
+  return { nextOffset, more: consumed > 0 && (typeof more === "boolean" ? more :
+    count !== undefined ? nextOffset < count : consumed === size) };
 }
 
 function credits(item: Row): Row[] {
@@ -55,12 +67,12 @@ function credits(item: Row): Row[] {
 }
 
 function byline(artists: Row[]): string {
-  return artists.map(artist => text(artist.name)).filter(Boolean).join(" / ");
+  return text(artists.map(artist => text(artist.name)).filter(Boolean).join(" / "));
 }
 
 // Project only catalog fields. Audio links, account identifiers and tracking parameters
 // from provider responses never enter the library.
-function tracks(value: unknown, albumFallback?: Row, limit = Infinity): Track[] {
+function tracks(value: unknown, albumFallback?: Row): Track[] {
   if (!Array.isArray(value)) throw failure();
   if (value.length > maxRows) throw oversized();
   const result: Track[] = [];
@@ -81,7 +93,6 @@ function tracks(value: unknown, albumFallback?: Row, limit = Infinity): Track[] 
       artwork: NetEaseCatalog.artworkURL(text(album.picUrl ?? item.coverImgUrl ?? albumFallback?.picUrl)),
       duration: (positive(item.duration ?? item.dt) ?? 0) / 1000,
     });
-    if (result.length >= limit) break;
   }
   return result;
 }
@@ -102,8 +113,8 @@ function collections(value: unknown, kind: CollectionKind, limit = pageSize): Co
     // A chart's summary provides titles and credits, never a playable id.
     const top = row(Array.isArray(item.tracks) ? item.tracks[0] : null);
     const lead = kind === "playlist" ? text(top.first) : "";
-    result.push({ kind, id, title, subtitle, count,
-      ...(lead ? { leader: [lead, text(top.second)].filter(Boolean).join(" · ") } : {}),
+    result.push({ source: "netease", kind, id, title, subtitle, count,
+      ...(lead ? { leader: text([lead, text(top.second)].filter(Boolean).join(" · "), 240) } : {}),
       artwork: NetEaseCatalog.artworkURL(text(item.coverImgUrl ?? item.picUrl)) });
     if (result.length >= limit) break;
   }
@@ -115,8 +126,9 @@ function shareURL(value: string): URL | undefined {
   const match = /https?:\/\/[^\s<>"“”‘’「」《》【】（）。，！？、]+/i.exec(value);
   if (!match || (match.index && /[a-z0-9+.:/@=?&]/i.test(value[match.index - 1]))) return;
   const token = match[0].replace(/[),!.]+$/, "");
-  if (!/^https?:\/\/(?:(?:(?:y|m)\.)?music\.163\.com|163cn\.tv)\//i.test(token) ||
-      token.includes("\\") || /[\u0000-\u001f]/.test(token)) return;
+  const authority = /^https?:\/\/([a-z0-9.-]+)\//i.exec(token)?.[1].toLowerCase();
+  if (!authority || !shareHosts.some(host => host === authority) ||
+      /[\\\x00-\x1f]|\/\.{1,2}(?:\/|$)|%2e/i.test(token)) return;
   try { return new URL(token); } catch { return; }
 }
 
@@ -158,7 +170,7 @@ async function readJSON(response: Response, signal: AbortSignal): Promise<Row> {
 }
 
 /** Read-only, anonymous NetEase catalog. Availability here says nothing about playback rights. */
-export class NetEaseCatalog {
+export class NetEaseCatalog implements SourceCatalog {
   describe(error: unknown) {
     return error instanceof CatalogError ? error.message : undefined;
   }
@@ -166,10 +178,23 @@ export class NetEaseCatalog {
     return lists.find(list => list.title === "新歌榜") ?? lists[0];
   }
 
-  private readonly fetcher: Fetcher;
+  private readonly pending = new Map<AbortController, number>();
+  private generation = 0;
 
-  constructor(fetcher: Fetcher = fetch) {
-    this.fetcher = fetcher;
+  constructor(private readonly fetcher: Fetcher = fetch, private readonly online: () => boolean = () => true) {}
+
+  cancelAll() {
+    this.generation++;
+    for (const [controller, timer] of this.pending) {
+      clearTimeout(timer);
+      controller.abort();
+    }
+    this.pending.clear();
+  }
+
+  private assertOnline(signal?: AbortSignal, generation = this.generation) {
+    signal?.throwIfAborted();
+    if (generation !== this.generation || !this.online()) throw new CatalogError("offline", "该音乐来源已关闭。");
   }
 
   static artworkURL(value?: string): string | undefined {
@@ -228,12 +253,13 @@ export class NetEaseCatalog {
 
   async songs(inCollection: CollectionRef, signal?: AbortSignal,
               onCollection?: (details: CollectionRef) => void): Promise<Track[]> {
-    const { kind, id } = inCollection;
-    if (!positive(id)) throw failure(404);
+    const generation = this.generation;
+    const { kind, id, source } = inCollection;
+    if (!positive(id) || (source !== undefined && source !== "netease")) throw failure(404);
     // A pasted share only supplies a kind and an ID. Use the same response
     // for its header and tracks, including the total when rows are restricted.
     const result = (item: Row, rows: unknown) => {
-      signal?.throwIfAborted();
+      this.assertOnline(signal, generation);
       if (item.id != null && positive(item.id) !== id) throw failure(404);
       const songs = tracks(rows, kind === "album" ? item : undefined);
       if (onCollection) {
@@ -245,6 +271,7 @@ export class NetEaseCatalog {
           subtitle: details.subtitle || inCollection.subtitle,
         });
       }
+      this.assertOnline(signal, generation);
       return songs;
     };
     if (kind === "playlist") {
@@ -262,31 +289,44 @@ export class NetEaseCatalog {
   }
 
   async searchSongs(keyword: string, offset = 0, limit = 30, signal?: AbortSignal,
-                    onRows?: (songs: Track[]) => void): Promise<Track[]> {
-    const result = await this.search(keyword, "song", offset, limit, signal);
-    signal?.throwIfAborted();
-    const songs = tracks(result.songs ?? [], undefined, Math.min(positive(limit) ?? 30, pageSize));
+                    onRows?: (songs: Track[]) => void): Promise<SourcePageRows<Track>> {
+    const generation = this.generation;
+    const { rows, ...cursor } = await this.search(keyword, "song", offset, limit, signal);
+    this.assertOnline(signal, generation);
+    const songs = tracks(rows);
     // Search omits most cover URLs. A single optional batch preserves order and avoids N+1 calls.
     const missing = songs.filter(song => !song.artwork).map(song => Number(song.id.slice(8)));
     if (missing.length) {
       // A view can show the first response immediately while the optional batch is in flight.
       onRows?.(songs);
+      this.assertOnline(signal, generation);
       try {
         const details = await this.details([...new Set(missing)], signal, 1800);
+        this.assertOnline(signal, generation);
         const covers = new Map(details.map(track => [track.id, track.artwork]));
-        return songs.map(song => song.artwork ? song : { ...song, artwork: covers.get(song.id) });
+        return { ...cursor, rows: songs.map(song => song.artwork ? song : { ...song, artwork: covers.get(song.id) }) };
       } catch {
-        signal?.throwIfAborted();
+        this.assertOnline(signal, generation);
         // Keep successful search results if optional artwork is unavailable.
       }
     }
-    return songs;
+    return { ...cursor, rows: songs };
+  }
+
+  async suggest(keyword: string, signal: AbortSignal) {
+    const generation = this.generation, query = suggestionText(keyword);
+    const result = await this.search(query, "song", 0, 8, signal);
+    this.assertOnline(signal, generation);
+    // Never run the cover lookup, open an account or request a second page.
+    const items = tracks(result.rows);
+    return matchingLabels(query, items.map(item =>
+      [item.title, item.artist === "未知歌手" ? "" : item.artist, item.album]));
   }
 
   async searchCollections(keyword: string, kind: CollectionKind, offset = 0, limit = 30,
-                          signal?: AbortSignal): Promise<CollectionRef[]> {
-    const result = await this.search(keyword, kind, offset, limit, signal);
-    return collections(result[searchFields[kind]] ?? [], kind, Math.min(positive(limit) ?? 30, pageSize));
+                          signal?: AbortSignal): Promise<SourcePageRows<CollectionRef>> {
+    const { rows, ...cursor } = await this.search(keyword, kind, offset, limit, signal);
+    return { ...cursor, rows: collections(rows, kind) };
   }
 
   async song(id: number, signal?: AbortSignal): Promise<Track> {
@@ -301,15 +341,21 @@ export class NetEaseCatalog {
   }
 
   private async search(keyword: string, kind: NetEaseLink["kind"], offset: number, limit: number,
-                       signal?: AbortSignal): Promise<Row> {
-    signal?.throwIfAborted();
+                       signal?: AbortSignal): Promise<SourcePageRows<unknown>> {
+    const generation = this.generation;
+    this.assertOnline(signal);
     const s = text(keyword).slice(0, 128);
-    if (!s) return {};
+    const start = positive(offset) ?? 0, size = Math.min(positive(limit) ?? 0, pageSize);
+    if (!s || !size || !Number.isSafeInteger(start + size)) return { rows: [], nextOffset: start, more: false };
     const data = await this.get("search/get", {
-      s, type: String(searchTypes[kind]), limit: String(Math.min(positive(limit) ?? 30, pageSize)),
-      offset: String(positive(offset) ?? 0),
+      s, type: String(searchTypes[kind]), limit: String(size), offset: String(start),
     }, signal);
-    return row(data.result);
+    this.assertOnline(signal, generation);
+    const result = row(data.result), items = result[searchFields[kind]] ?? [];
+    if (!Array.isArray(items)) throw failure();
+    if (items.length > maxRows) throw oversized();
+    const rows = items.slice(0, size);
+    return { rows, ...searchCursor(start, size, rows.length, result.hasMore, result[kind + "Count"]) };
   }
 
   private get(path: string, query: Record<string, string>, signal?: AbortSignal, timeout?: number): Promise<Row> {
@@ -323,11 +369,13 @@ export class NetEaseCatalog {
 
   private async request<T>(url: string, method: "GET" | "HEAD", signal: AbortSignal | undefined,
                            read: (response: Response, active: AbortSignal) => Promise<T>, budget = 10_000): Promise<T> {
-    signal?.throwIfAborted();
+    this.assertOnline(signal);
+    const generation = this.generation;
     const controller = new AbortController();
     const cancel = () => controller.abort();
     signal?.addEventListener("abort", cancel, { once: true });
     const timeout = setTimeout(cancel, budget);
+    this.pending.set(controller, timeout);
     let response: Response | undefined;
     try {
       response = await this.fetcher(url, {
@@ -338,14 +386,16 @@ export class NetEaseCatalog {
       if (response.redirected) throw failure();
       const result = await read(response, controller.signal);
       controller.signal.throwIfAborted();
+      this.assertOnline(signal, generation);
       return result;
     } catch (error) {
-      signal?.throwIfAborted();
+      this.assertOnline(signal, generation);
       if (controller.signal.aborted) throw new CatalogError("timeout", "网易云音乐响应超时，请重试。");
       if (error instanceof CatalogError) throw error;
       throw new CatalogError("network", "无法连接网易云音乐，请检查网络后重试。");
     } finally {
       clearTimeout(timeout);
+      this.pending.delete(controller);
       signal?.removeEventListener("abort", cancel);
       if (response?.body && !response.body.locked) void response.body.cancel().catch(() => {});
     }
