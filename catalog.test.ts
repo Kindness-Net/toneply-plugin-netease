@@ -364,3 +364,35 @@ test("completions deduplicate width and case variants, bound output and reject n
     expect(suggestionText(value)).toBe("");
   }
 });
+
+test("playlist indexes fill gaps in batches, ignoring unrelated details and retaining provider order", async () => {
+  const calls: number[][] = [];
+  const trackIds = Array.from({ length: 203 }, (_, i) => ({ id: i + 1 }));
+  const catalog = new NetEaseCatalog(async url => {
+    const parsed = new URL(url);
+    if (parsed.pathname.endsWith("/playlist/detail")) return json({ code: 200, playlist: {
+      id: collection.id, tracks: [{ ...song, id: 2 }], trackIds: [trackIds[0], ...trackIds, { id: -1 }],
+    } });
+    const ids: number[] = JSON.parse(parsed.searchParams.get("ids")!);
+    calls.push(ids);
+    return json({ code: 200, songs: [song, ...ids.filter(id => id !== 52).reverse().map(id => ({ ...song, id }))] });
+  });
+  const rows = await catalog.songs(collection);
+  expect(calls.map(batch => batch.length)).toEqual([100, 100, 2]);
+  expect(calls[0].includes(2)).toBe(false);
+  expect(rows.map(row => row.id)).toEqual(trackIds.filter(item => item.id !== 52).map(item => "netease:" + item.id));
+});
+
+test("a foreign playlist or cancelled header cannot initiate detail requests", async () => {
+  for (const mismatch of [true, false]) {
+    const stop = new AbortController();
+    let count = 0;
+    const catalog = new NetEaseCatalog(async () => {
+      count++;
+      return json({ code: 200, playlist: { id: mismatch ? 123 : collection.id, name: "列表", trackIds: [{ id: 88 }] } });
+    });
+    const error = await catalog.songs(collection, stop.signal, () => stop.abort()).catch(value => value);
+    expect(error instanceof Error).toBe(true);
+    expect(count).toBe(1);
+  }
+});

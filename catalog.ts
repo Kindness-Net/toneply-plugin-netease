@@ -277,7 +277,32 @@ export class NetEaseCatalog implements SourceCatalog {
     if (kind === "playlist") {
       const data = await this.get("playlist/detail", { id: String(id) }, signal);
       const list = row(data.result ?? data.playlist);
-      return result(list, list.tracks);
+      const index = list.trackIds;
+      if (!Array.isArray(index) || !index.length) return result(list, list.tracks);
+      if (index.length > 10_000) throw oversized();
+      const known = result({ ...list, trackCount: positive(list.trackCount) ?? index.length }, list.tracks ?? []);
+      const order = new Set<number>();
+      for (const entry of index) {
+        const key = positive(row(entry).id);
+        if (key) order.add(key);
+      }
+      if (!order.size) return known;
+      const byID = new Map(known.map(track => [Number(track.id.slice(8)), track]));
+      const missing = Array.from(order).filter(key => !byID.has(key));
+      // A provider can send a complete index with only a preview of the tracks.
+      // Request missing public metadata in bounded batches, never media URLs.
+      for (let start = 0; start < missing.length; start += 100) {
+        this.assertOnline(signal, generation);
+        const batch = missing.slice(start, start + 100);
+        const records = await this.details(batch, signal);
+        this.assertOnline(signal, generation);
+        const wanted = new Set(batch);
+        for (const track of records) {
+          const key = Number(track.id.slice(8));
+          if (wanted.delete(key)) byID.set(key, track);
+        }
+      }
+      return Array.from(order).flatMap(key => byID.get(key) ?? []);
     }
     if (kind === "artist") {
       const data = await this.get(`artist/${id}`, {}, signal);
