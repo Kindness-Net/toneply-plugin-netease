@@ -1,3 +1,4 @@
+import { matchTrack } from "./matching";
 import type { SourceHost } from "./host/source";
 import { CatalogError, NetEaseCatalog, shareHosts } from "./catalog";
 import { NetEaseSession } from "./netease";
@@ -30,6 +31,9 @@ export default function activate(api: SourceHost) {
       "page.mandarin": "Chinese music", "page.indie": "Indie", "page.easy": "Easy listening",
       "华语": "Chinese music", "独立": "Indie", "轻音乐": "Easy listening",
     } },
+    async findCover(query, signal) {
+      return (await matchTrack(query, signal, catalog.searchSongs.bind(catalog)))?.artwork;
+    },
     actions: {
       async home({ page }, signal) {
         const section = pages.find(item => item.id === page);
