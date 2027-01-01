@@ -164,6 +164,23 @@ function business(app: string, operation: string, payload: string) {
   if (typeof payload !== "string" || payload.length > 4096 || encoder.encode(payload).length > 4096)
     fail("ERR_PROFILE_REQUEST");
   switch (operation) {
+    case "profile":
+    case "star":
+      return object(payload, []);
+    case "recent":
+      object(payload, []);
+      return { limit: 300, qualityFlag: true };
+    case "created":
+    case "collected":
+    case "listTracks": {
+      const fields = operation === "listTracks" ? ["playlistId", "limit", "offset"] : ["limit", "offset"];
+      const { playlistId, limit, offset } = object(payload, fields);
+      if (limit !== 30 || typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || offset > 100_000)
+        fail("ERR_PROFILE_REQUEST");
+      if (operation !== "listTracks") return { limit, offset };
+      if (!opaque(playlistId, 256)) fail("ERR_PROFILE_REQUEST");
+      return { playlistId, limit, offset, qualityFlag: true };
+    }
     case "guest":
     case "qr":
       object(payload, []);

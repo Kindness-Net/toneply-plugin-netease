@@ -330,3 +330,17 @@ test("word timings are absolute and translation follows the selected timeline wi
     expect(plain?.lines[0]).toMatchObject({ start: 2, text: "丙", translation: "B", words: [] });
   }
 });
+
+test("cloud reads post to a fixed path and distinguish an empty playlist from a denied operation", async () => {
+  const calls: string[] = [];
+  const client = new NetEaseApi(signer, async (url, options) => {
+    expect(options?.method).toBe("POST");
+    calls.push(String(url));
+    return Response.json({ code: 200, data: null });
+  });
+  const values = { playlistId: "one", limit: 30, offset: 30 };
+  expect(await client.library(handle, guest, "listTracks", values, signal())).toEqual({ id: "one", trackCount: 0, tracks: [] });
+  expect(calls[0].endsWith("/playlist/song/list/get/v5")).toBe(true);
+  await fails(api(null, { subCode: 10003 }).library(handle, guest, "listTracks", values, signal()), "denied");
+  await fails(api(null).library(handle, guest, "created", {}, signal()), "unavailable");
+});

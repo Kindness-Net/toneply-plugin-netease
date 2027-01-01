@@ -44,6 +44,7 @@ export default function activate(api: SourceHost) {
       return (await matchTrack(query, signal, catalog.searchSongs.bind(catalog)))?.artwork;
     },
     actions: {
+      ...session.libraryActions(),
       async home({ page }, signal) {
         const section = pages.find(item => item.id === page);
         if (page !== undefined && !section) throw new CatalogError("missing", "此栏目不存在。");
@@ -58,7 +59,7 @@ export default function activate(api: SourceHost) {
       disconnect: () => session.disconnect(), cancelScan: () => session.cancelScan(),
       search: (...args) => session.search(...args),
     },
-    qualities, requiresAccount: ["stream", "lyrics"],
+    qualities, requiresAccount: ["stream", "lyrics", "playlists", "playlist", "liked", "recent"],
     resolve: (...args) => session.resolve(...args),
     lyrics: (...args) => session.lyrics(...args),
     findLyrics: (query, signal) => session.findLyrics(query, signal),

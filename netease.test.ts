@@ -66,6 +66,7 @@ function fixture() {
     qr: url => url === qr.url ? matrix : "",
   };
   const api: API = {
+    library: async () => { throw new Error("unexpected library request"); },
     guest: async handle => { calls.push("guest " + handle); return guest; },
     qr: async (_, token) => { calls.push("qr " + token); return qr; },
     poll: async (_, token, key) => { calls.push("poll " + token + " " + key); return { status: 803, token: member }; },
@@ -557,3 +558,107 @@ test("explicit lyric matching retains the same session and rejects ambiguous edi
   expect(calls).toEqual(["guest h1", "lyrics " + guest + " " + id]);
   session.disconnect();
 });
+
+async function signedIn(advance: (ms: number) => Promise<void>) {
+  const fixtureData = fixture();
+  await fixtureData.session.connect(file);
+  await fixtureData.session.startScan();
+  await advance(2000);
+  expect(fixtureData.session.status()).toBe("member");
+  return { ...fixtureData, actions: fixtureData.session.libraryActions() };
+}
+const sampleRecord = { id, name: "条目", artists: [{ name: "甲" }], album: { name: "合集" },
+  duration: 25000, originalId: 57, playUrl: "PRIVATE", coverImgUrl: "https://invalid.example/img.png" };
+
+test("guest profile and library reads do not initiate an account flow", async () => {
+  const { session, calls } = fixture();
+  const actions = session.libraryActions();
+  expect(await actions.profile!({}, signal())).toBeNull();
+  await session.connect(file);
+  expect(await actions.profile!({}, signal())).toBeNull();
+  for (const name of ["playlists", "liked", "recent"] as const)
+    await fails(actions[name]!({ offset: 0 }, signal()), "signIn");
+  expect(calls).toEqual(["guest h1"]);
+  expect(session.scanning()).toBe(false);
+  session.disconnect();
+});
+
+test("created, fixed and subscribed lists retain identity across raw offsets and never leak account fields", () => withClock(async advance => {
+  const { session, api, actions } = await signedIn(advance);
+  const operations: string[] = [];
+  const hearts = { id: "star", name: "红心", specialType: 5, trackCount: 2 };
+  api.library = async (_, token, op, data) => {
+    expect(token).toBe(member);
+    operations.push(op);
+    if (op === "profile") return { nickname: "示例用户", signature: "简短介绍", id: "PRIVATE",
+      fullVipDetail: [{ type: 15, expireTime: 1 }, { type: 6, expireTime: Date.now() + 60_000 }] };
+    if (op === "created") return { recordCount: 3, records: [
+      { id: "list", name: "自建", trackCount: 3, creatorId: "PRIVATE" }, { id: "bad#", name: "隐藏" }, hearts,
+    ] };
+    if (op === "collected") {
+      expect(data.offset).toBe(0);
+      return { recordCount: 2, records: [hearts, { id: "other", name: "收藏", trackCount: 90 }] };
+    }
+    if (op === "listTracks") return { id: data.playlistId, trackCount: 4, tracks: [
+      sampleRecord, { ...sampleRecord, id: "hidden", visible: false }, sampleRecord,
+    ] };
+    throw leak;
+  };
+  expect(await actions.profile!({}, signal())).toEqual({ name: "示例用户", bio: "简短介绍", membership: "黑胶 VIP" });
+  const mine = await actions.playlists!({ offset: 0 }, signal());
+  expect(mine).toEqual({ nextOffset: 3, more: true, rows: [
+    { id: "list", title: "自建", count: 3, owned: true, fixed: false },
+    { id: "star", title: "红心", count: 2, owned: true, fixed: true },
+  ] });
+  const saved = await actions.playlists!({ offset: 3 }, signal());
+  expect(saved).toEqual({ nextOffset: 5, more: false, rows: [
+    { id: "other", title: "收藏", count: 90, owned: false, fixed: true },
+  ] });
+  const tracks = await actions.playlist!({ id: "list", offset: 0 }, signal());
+  expect(tracks.rows.length).toBe(1);
+  expect(tracks.rows[0]).toMatchObject({ id: "netease-open:" + id, title: "条目", duration: 25 });
+  expect(tracks).toMatchObject({ more: true, nextOffset: 3 });
+  expect(JSON.stringify(tracks)).not.toContain("PRIVATE");
+  expect(operations).toEqual(["profile", "created", "collected", "listTracks"]);
+  session.disconnect();
+}));
+
+test("recent and heart tracks retain opaque IDs and reject a different playlist", () => withClock(async advance => {
+  const { session, api, actions } = await signedIn(advance);
+  let stars = 0;
+  api.library = async (_, __, op, payload) => {
+    if (op === "star") { stars++; return { id: "hearts" }; }
+    if (op === "recent") return { songListVo: [{ ...sampleRecord, artists: null, artistName: "乙" }] };
+    return { id: "hearts", tracks: [sampleRecord], trackCount: 2 };
+  };
+  const a = await actions.liked!({ offset: 0 }, signal());
+  expect(a.rows[0].id).toBe("netease-open:" + id);
+  expect((await actions.liked!({ offset: 1 }, signal())).more).toBe(false);
+  expect(stars).toBe(1);
+  expect((await actions.recent!({ offset: 0 }, signal())).rows[0].artist).toBe("乙");
+  await fails(actions.playlist!({ id: "wrong", offset: 0 }, signal()), "unmatched");
+  await fails(actions.playlist!({ id: "bad?value", offset: 0 }, signal()), "format");
+  session.disconnect();
+}));
+
+test("a logout cancels cloud work and the next account cannot resume a previous cursor", () => withClock(async advance => {
+  const { session, api, actions } = await signedIn(advance);
+  const pending = deferred<Record<string, unknown>>();
+  let child: AbortSignal | undefined;
+  api.library = async (_, __, op, ___, signal) => {
+    if (op === "created") return { records: [{ id: "one", name: "一" }], recordCount: 2 };
+    child = signal;
+    return pending.promise;
+  };
+  const first = await actions.playlists!({ offset: 0 }, signal());
+  const job = actions.recent!({ offset: 0 }, signal());
+  await actions.signOut!({}, signal());
+  expect(child?.aborted).toBe(true);
+  pending.resolve({ songListVo: [sampleRecord] });
+  await fails(job, "abort");
+  expect(session.status()).toBe("guest");
+  await session.startScan();
+  await advance(2000);
+  await fails(actions.playlists!({ offset: first.nextOffset! }, signal()), "unavailable");
+  session.disconnect();
+}));

@@ -2,12 +2,13 @@ import { batch, signal } from "nsh";
 import { qualityRequest } from "./quality";
 import { SourceError, type Stream } from "./host/audioSource";
 import { cloudID, openID, trackSource, type Track } from "./host/media";
-import { ApiError, type NetEaseApi, type OpenSong } from "./neteaseApi";
+import { CloudLibrary, type LibraryContext } from "./library";
+import { ApiError, openSong, type NetEaseApi, type OpenSong } from "./neteaseApi";
 import type { LyricDocument } from "./host/lyrics";
-import type { MediaQuery, SourcePageRows } from "./host/source";
+import type { MediaQuery, SourceActions, SourcePageRows } from "./host/source";
 import { matchTrack } from "./matching";
 
-type API = Pick<NetEaseApi, "guest" | "qr" | "poll" | "search" | "detail" | "stream" | "lyrics">;
+type API = Pick<NetEaseApi, "guest" | "qr" | "poll" | "search" | "detail" | "stream" | "lyrics" | "library">;
 type Access = { open(path: string): Promise<string>; close(handle: string): void; qr(text: string): string };
 type Status = "disconnected" | "connecting" | "guest" | "member";
 type Session = { handle: string; token: string; epoch: AbortController };
@@ -58,6 +59,7 @@ export class NetEaseSession {
   private scan?: AbortController;
   private pollTimer?: number;
   private scanDeadline?: number;
+  private library = new CloudLibrary();
   private readonly ids = new Map<number, string>();
   private readonly lookups = new Map<number, Lookup>();
 
@@ -176,6 +178,8 @@ export class NetEaseSession {
     for (const entry of this.lookups.values()) entry.controller.abort();
     this.lookups.clear();
     this.ids.clear();
+    this.library.clear();
+    this.library = new CloudLibrary();
     this.expires = 0;
     return previous;
   }
@@ -251,6 +255,46 @@ export class NetEaseSession {
       signal.removeEventListener("abort", cancel);
       auth.epoch.signal.removeEventListener("abort", cancel);
     }
+  }
+
+  private cloud<T>(signal: AbortSignal, run: (lib: CloudLibrary, ctx: LibraryContext) => Promise<T>) {
+    return this.request(signal, async ({ handle, token }, child) => {
+      if (this.status() !== "member") throw new SourceError("signIn");
+      const lib = this.library;
+      return run(lib, {
+        call: async (operation, payload) => {
+          this.requireOnline(child);
+          const data = await this.api.library(handle, token, operation, payload, child);
+          this.requireOnline(child);
+          return data;
+        },
+        track: raw => {
+          this.requireOnline(child);
+          const value = openSong(raw);
+          if (!value) return;
+          if (value.originalId) this.remember(value.originalId, value.id);
+          return project(value);
+        },
+      });
+    });
+  }
+
+  libraryActions(): SourceActions {
+    return {
+      profile: async (_, signal) => {
+        live(signal);
+        return this.status() === "member" ? this.cloud(signal, (lib, ctx) => lib.profile(ctx)) : null;
+      },
+      signOut: async (_, signal) => {
+        live(signal);
+        if (this.status() === "member") this.signOut();
+        else this.disconnect();
+      },
+      playlists: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.playlists(ctx, offset)),
+      playlist: ({ id, offset }, signal) => this.cloud(signal, (lib, ctx) => lib.playlist(ctx, id, offset)),
+      liked: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.liked(ctx, offset)),
+      recent: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.recent(ctx, offset)),
+    };
   }
 
   async search(keyword: string, offset: number, limit: number, signal: AbortSignal): Promise<SourcePageRows<Track>> {

@@ -29,7 +29,7 @@ test("registers without network traffic, opens no session and cleans up through 
     expect(provider.runtime).toBe("sources");
     expect(typeof provider.resolve).toBe("function");
     expect(typeof provider.lyrics).toBe("function");
-    expect(provider.requiresAccount).toEqual(["stream", "lyrics"]);
+    expect(provider.requiresAccount).toEqual(["stream", "lyrics", "playlists", "playlist", "liked", "recent"]);
     expect("resolve" in provider.account!).toBe(false);
     expect("lyrics" in provider.account!).toBe(false);
     expect(typeof provider.catalog?.suggest).toBe("function");
@@ -115,7 +115,7 @@ test("each localized navigation entry reads a single public catalog feed and lab
       .toEqual([["p1.music.126.net","/","GET"],["p2.music.126.net","/","GET"]]);
     expect(typeof provider.findCover).toBe("function");
     expect(provider.shareHosts).toEqual(["music.163.com","y.music.163.com","m.music.163.com","163cn.tv"]);
-    expect(Object.keys(provider.actions!)).toEqual(["home"]);
+    expect(Object.keys(provider.actions!).sort()).toEqual(["home", "liked", "playlist", "playlists", "profile", "recent", "signOut"]);
     expect(provider.locales?.en.home).toBeDefined();
     const home = provider.actions!.home!;
     const signal = new AbortController().signal;

@@ -44,7 +44,18 @@ type Poll = { status: 800 | 801 | 802 | 803 | 804; token?: string; expiresIn?: n
 type Preview = { start: number; end: number };
 
 const endpoint = "https://openapi.music.163.com/openapi/music/basic/";
+const libraryPaths = {
+  profile: "user/profile/get/v2",
+  created: "playlist/created/get/v2",
+  collected: "playlist/subed/get/v2",
+  star: "playlist/star/get/v2",
+  listTracks: "playlist/song/list/get/v5",
+  recent: "song/play/record/list",
+};
+export type LibraryOperation = keyof typeof libraryPaths;
+
 const paths = {
+  ...libraryPaths,
   guest: "oauth2/login/anonymous",
   qr: "user/oauth2/qrcodekey/get/v2",
   poll: "oauth2/device/login/qrcode/get",
@@ -142,6 +153,7 @@ async function read(response: Response, signal: AbortSignal, operation: Operatio
   if (envelope.needLogin) fail("signIn");
   if (!visible(envelope)) fail("denied");
   if (operation === "lyrics" && envelope.data === null) return { noLyric: true };
+  if (operation === "listTracks" && envelope.data === null) return { tracks: [], trackCount: 0 };
   const data = row(envelope.data);
   if (!data) fail(envelope.data === null ? "unavailable" : "format");
   subcodes(data);
@@ -156,7 +168,8 @@ function visible(item: Row) {
 }
 
 function text(value: unknown): string {
-  return typeof value === "string" ? value.replace(/[\x00-\x1f\x7f]+/g, " ").trim().slice(0, 512) : "";
+  return typeof value === "string" ? value.replace(/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]+/gu, " ").trim()
+    .slice(0, 500).replace(/[\uD800-\uDBFF]$/, "") : "";
 }
 
 function name(value: unknown): string {
@@ -170,7 +183,7 @@ function originalId(item: Row): { originalId?: number } {
   return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? { originalId: id } : {};
 }
 
-function project(value: unknown): OpenSong | undefined {
+export function openSong(value: unknown): OpenSong | undefined {
   const item = row(value);
   if (!item || !visible(item) || !opaque(item.id)) return;
   const title = text(item.name);
@@ -179,8 +192,8 @@ function project(value: unknown): OpenSong | undefined {
   const artists = Array.isArray(item.artists) ? item.artists.slice(0, 32).map(name).filter(Boolean) : [];
   const artwork = typeof item.coverImgUrl === "string" ? NetEaseCatalog.artworkURL(item.coverImgUrl) : undefined;
   return {
-    id: item.id, ...originalId(item), title, artist: artists.join(" / ") || "未知歌手",
-    album: name(item.album), ...(artwork ? { artwork } : {}), duration: ms / 1000,
+    id: item.id, ...originalId(item), title, artist: (artists.join(" / ") || text(item.artistName) || "未知歌手").slice(0, 500),
+    album: name(item.album) || text(item.albumName), ...(artwork ? { artwork } : {}), duration: ms / 1000,
     playable: item.playFlag === true && item.plLevel !== "none",
   };
 }
@@ -292,6 +305,14 @@ export class NetEaseApi {
     }
   }
 
+  async library(handle: string, token: string, operation: LibraryOperation, payload: Row, signal: AbortSignal) {
+    if (!Object.hasOwn(libraryPaths, operation)) fail("format");
+    const data = await this.call(handle, token, operation, payload, signal);
+    if (operation === "listTracks" && data.id == null && Array.isArray(data.tracks) && !data.tracks.length)
+      return { ...data, id: payload.playlistId };
+    return data;
+  }
+
   async guest(handle: string, signal: AbortSignal): Promise<string> {
     return tokenOf((await this.call(handle, "", "guest", {}, signal)).accessToken);
   }
@@ -331,7 +352,7 @@ export class NetEaseApi {
     let consumed = 0;
     for (const value of data.records) {
       consumed++;
-      const song = project(value);
+      const song = openSong(value);
       if (song) songs.push(song);
       if (songs.length === limit) break;
     }
