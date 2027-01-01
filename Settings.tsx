@@ -39,13 +39,13 @@ export function accountSettings(api: SourceHost, music: NetEaseSession, kit: Set
   const member = () => music.status() === "member";
   const guide = async () => {
     try {
-      const link = "https://developer.music.163.com/st/developer/document?docId=9504d35aa41a47c6ac9830b2dbf48f94";
+      const link = "https://developer.music.163.com/st/developer/document?docId=dedbcbb56c434e40aafcbc416901774c";
       if ((await openUrl(link)).opened) return;
     } catch {}
-    music.notice.set("未能打开接入指南，请前往 developer.music.163.com。");
+    if (live) music.notice.set("未能打开厂商指南，请前往 developer.music.163.com 查看应用管理。");
   };
   return <>
-    <Option text={music.connected() ? member() ? "个人账号" : "游客模式" : "开放平台授权"}
+    <Option text={music.connected() ? member() ? "个人账号" : "游客模式" : "厂商应用授权"}
       last detail={music.notice()}>
       <If when={music.connected()} else={
         <Pill id="connect-music" height={29} font={12} text={waiting() ? "取消" : "选择授权文件…"} primary={!waiting()}
@@ -63,7 +63,7 @@ export function accountSettings(api: SourceHost, music: NetEaseSession, kit: Set
     <If when={!music.connected()}>
       <View style={{ ...row, paddingHorizontal: 15, paddingVertical: 10, gap: 9 }}>
         <Text style={{ flex: 1, color: c().dim, fontSize: 12, lineHeight: 17 }}>
-          {"请使用含 appId、privateKey 和 device 的 JSON 文件。个人会员账号可在连接后扫码登录。"}
+          {"在线播放需厂商应用的播放权限。个人开发者目前仅可使用 ncm-cli。已有厂商授权时，请选择含 appId、privateKey 和 device 的 JSON 文件。"}
         </Text>
         <Pill id="music-guide" text="接入指南 ↗" font={12} height={27} onPress={() => void guide()} />
       </View>
