@@ -13,7 +13,7 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir "$work/scripts"
 cp scripts/Metadata.tsx "$work/scripts/"
-cp nsh.json tsconfig.json Plugin.tsx Settings.tsx authorizedFile.ts catalog.ts suggestions.ts netease.ts neteaseAccess.ts neteaseApi.ts neteaseSigner.ts qr.ts "$work/"
+cp nsh.json tsconfig.json Plugin.tsx Settings.tsx authorizedFile.ts catalog.ts matching.ts suggestions.ts netease.ts neteaseAccess.ts neteaseApi.ts neteaseSigner.ts qr.ts "$work/"
 mkdir "$work/host"
 cp host/source.ts host/media.ts host/audioSource.ts host/lyrics.ts "$work/host/"
 cat > "$work/Probe.tsx" <<TS

@@ -31,6 +31,11 @@ export default function activate(api: SourceHost) {
       "page.mandarin": "Chinese music", "page.indie": "Indie", "page.easy": "Easy listening",
       "华语": "Chinese music", "独立": "Indie", "轻音乐": "Easy listening",
     } },
+    // The host checks a matched cover against these exact image origins.
+    permissions: { network: [
+      { host: "p1.music.126.net", pathPrefix: "/", methods: ["GET"] },
+      { host: "p2.music.126.net", pathPrefix: "/", methods: ["GET"] },
+    ] },
     async findCover(query, signal) {
       return (await matchTrack(query, signal, catalog.searchSongs.bind(catalog)))?.artwork;
     },

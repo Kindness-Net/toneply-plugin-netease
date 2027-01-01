@@ -111,6 +111,9 @@ test("each localized navigation entry reads a single public catalog feed and lab
     online: key => key === "netease", settingsOpen: () => false, changed() {},
   });
   try {
+    expect(provider.permissions?.network?.map(rule => [rule.host, rule.pathPrefix, ...rule.methods]))
+      .toEqual([["p1.music.126.net","/","GET"],["p2.music.126.net","/","GET"]]);
+    expect(typeof provider.findCover).toBe("function");
     expect(provider.shareHosts).toEqual(["music.163.com","y.music.163.com","m.music.163.com","163cn.tv"]);
     expect(Object.keys(provider.actions!)).toEqual(["home"]);
     expect(provider.locales?.en.home).toBeDefined();
