@@ -58,11 +58,16 @@ export function AccessProbe({ keys }: { keys: string[] }) {
     qr: (text: string) => NeteaseAccess.qr(text),
   };
 
+  const songId = "open-test";
   const cases = [
     ["oauth2/login/anonymous", ""],
     ["user/oauth2/qrcodekey/get/v2", guest],
     ["oauth2/device/login/qrcode/get", guest],
     ["search/song/get/v3", member],
+    ["user/profile/get/v2", member],
+    ["playlist/song/like/v2", member],
+    ["song/playurl/get/v2", member],
+    ["song/lyric/word/by/word/get", member],
     ["search/song/get/v3", guest],
     ["oauth2/login/anonymous", ""],
     ["search/song/get/v3", guest],
@@ -70,7 +75,7 @@ export function AccessProbe({ keys }: { keys: string[] }) {
   let sent = 0;
   const fake: typeof fetch = async (url, options) => {
     const [path, token] = cases[sent];
-    const index = sent < 5 ? 0 : 1, app = "test-" + index;
+    const index = sent < cases.length - 2 ? 0 : 1, app = "test-" + index;
     check(url === "https://openapi.music.163.com/openapi/music/basic/" + path);
     check(options?.method === "POST" && options.credentials === "omit" && options.redirect === "error");
     check(typeof options.body === "string");
@@ -85,6 +90,18 @@ export function AccessProbe({ keys }: { keys: string[] }) {
     } else if (sent === 2) {
       check(biz.key === qrKey && biz.clientId === app);
       data = { status: 803, accessToken: { accessToken: member, expireTime: 120 } };
+    } else if (path === "user/profile/get/v2") {
+      check(!Object.keys(biz).length);
+      data = { nickname: "Fixture" };
+    } else if (path === "playlist/song/like/v2") {
+      check(biz.isLike === true && biz.songId === songId);
+      data = true;
+    } else if (path === "song/playurl/get/v2") {
+      check(biz.bitrate === 999 && biz.songId === songId && !("quality" in biz));
+      data = { songId, url: "https://m1.music.126.net/fixture-only", level: "lossless", type: "FLAC" };
+    } else if (path === "song/lyric/word/by/word/get") {
+      check(biz.songId === songId && Object.keys(biz).length === 1);
+      data = { songId, noLyric: true };
     } else {
       check(biz.qualityFlag === true && biz.keyword === query && biz.offset === 0 && biz.limit === 5);
       data = { records: [] };
@@ -125,6 +142,13 @@ export function AccessProbe({ keys }: { keys: string[] }) {
       await authenticated;
       check(!session.scanning() && !session.matrix().length);
       await search();
+      const actions = session.libraryActions();
+      check((await actions.profile!({}, abort()))?.name === "Fixture");
+      const track = { id: "netease-open:" + songId, title: "Test", artist: "Fixture", album: "Unit", duration: 60 };
+      await actions.like!({ id: track.id, on: true }, abort());
+      const stream = await session.resolve(track, abort(), "lossless");
+      check(stream.quality === "lossless" && stream.format === "flac");
+      check(await session.lyrics(track, abort()) === undefined);
       session.switchToGuest();
       check(session.status() === "guest");
       await search();

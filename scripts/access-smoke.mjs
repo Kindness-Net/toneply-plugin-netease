@@ -66,7 +66,8 @@ function probe() {
   for (const dir of ["assets", "host", "tests"]) mkdirSync(join(app, dir), { recursive: true });
   const sources = [
     "tsconfig.json", "tests/AccessProbe.tsx",
-    ...["netease", "neteaseApi", "neteaseAccess", "neteaseSigner", "qr", "authorizedFile", "catalog", "suggestions"]
+    ...["netease", "neteaseApi", "neteaseAccess", "neteaseSigner", "qr", "authorizedFile", "catalog", "suggestions",
+      "quality", "timedText", "matching", "library"]
       .map(name => name + ".ts"),
     "host/audioSource.ts", "host/lyrics.ts", "host/media.ts", "host/source.ts",
   ];
@@ -115,4 +116,4 @@ try {
 } finally {
   clean();
 }
-if (!process.exitCode) console.log("PASS native access: grants, 7 verified signatures, QR, sign-out, profile switch and revocation");
+if (!process.exitCode) console.log("PASS native access: grants, 11 verified signatures, QR, cloud actions, playback metadata, account switch and revocation");
