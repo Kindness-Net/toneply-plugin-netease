@@ -417,3 +417,12 @@ test("hot discussion rows are deduplicated without affecting the raw comment cur
   catalog.cancelAll();
   expect((await catalog.comments(57, 3, signal)).rows.length).toBe(2);
 });
+
+test("comment refusals keep their host error reason and do not query another endpoint", async () => {
+  for (const [code, reason] of [[-462, "denied"], [429, "limit"], [404, "unavailable"]] as const) {
+    let calls = 0;
+    const catalog = new NetEaseCatalog(async () => { calls++; return json({ code, message: "private" }); });
+    await expect(catalog.comments(57, 0, new AbortController().signal)).rejects.toMatchObject({ reason });
+    expect(calls).toBe(1);
+  }
+});

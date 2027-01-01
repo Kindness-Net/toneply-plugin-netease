@@ -14,13 +14,20 @@ const maxRows = 5_000;
 const searchTypes = { song: 1, album: 10, artist: 100, playlist: 1000 };
 const searchFields = { song: "songs", album: "albums", artist: "artists", playlist: "playlists" };
 
+const reasons = {
+  network: "network", timeout: "network", missing: "unavailable", restricted: "denied",
+  busy: "limit", invalid: "format", size: "limit", offline: "offline",
+} as const;
+
 export class CatalogError extends Error {
-  readonly code: "network" | "timeout" | "missing" | "restricted" | "busy" | "invalid" | "size" | "offline";
+  readonly code: keyof typeof reasons;
+  readonly reason: typeof reasons[keyof typeof reasons];
 
   constructor(code: CatalogError["code"], message: string) {
     super(message);
     this.name = "CatalogError";
     this.code = code;
+    this.reason = reasons[code];
   }
 }
 
