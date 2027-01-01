@@ -543,3 +543,17 @@ test("a quality restriction ends playback without another request or a new sessi
   expect(session.status()).toBe("guest");
   session.disconnect();
 });
+
+test("explicit lyric matching retains the same session and rejects ambiguous editions", async () => {
+  const { session, api, calls } = fixture();
+  const input = { title: "示例", artist: "艺术家", duration: 61, album: "专辑" };
+  expect(await session.findLyrics(input, signal())).toBeUndefined();
+  await session.connect(file);
+  api.search = async () => ({ rows: [song(id, input), song("other", input)] });
+  expect(await session.findLyrics(input, signal())).toBeUndefined();
+  expect(calls).toEqual(["guest h1"]);
+  api.search = async () => ({ rows: [song(id, input)] });
+  expect(await session.findLyrics(input, signal())).toBe(document);
+  expect(calls).toEqual(["guest h1", "lyrics " + guest + " " + id]);
+  session.disconnect();
+});

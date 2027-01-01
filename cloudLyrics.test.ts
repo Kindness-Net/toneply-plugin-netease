@@ -5,8 +5,8 @@ import { NetEaseApi } from "./neteaseApi";
 // trigger a second, anonymous lyrics request.
 const sample = {
   songId: "fixture",
-  lyric: "[00:01.00]测试甲\n[00:04]测试乙",
-  transLyric: "[00:01.05]Test A\n[00:04]Test B",
+  lrc: "[00:01.00]测试甲\n[00:04]测试乙",
+  tlyric: "[00:01.05]Test A\n[00:04]Test B",
 };
 const response = (data: unknown) => Response.json({ code: 200, data });
 const load = (request: typeof fetch, signal = new AbortController().signal, id = sample.songId) =>
@@ -23,7 +23,7 @@ test("a request for authorized timed text uses only the granted API and carries 
     [1, "测试甲", "Test A"], [4, "测试乙", "Test B"],
   ]);
   expect(calls.length).toBe(1);
-  expect(calls[0][0]).toBe("https://openapi.music.163.com/openapi/music/basic/song/lyric/get/v2");
+  expect(calls[0][0]).toBe("https://openapi.music.163.com/openapi/music/basic/song/lyric/word/by/word/get");
   expect(calls[0][1]).toMatchObject({ method: "POST", redirect: "error", credentials: "omit", cache: "no-store" });
   expect(new Headers(calls[0][1]?.headers).has("cookie")).toBe(false);
   expect(await load(request)).toBeDefined();
@@ -42,15 +42,15 @@ test("restricted or mismatched lyrics never produce text or invoke another endpo
     expect(calls).toBe(1);
   }
   for (const data of [
-    { ...sample, noLyric: true }, { ...sample, uncollected: true }, { ...sample, pureMusic: true },
-    { ...sample, lyric: null }, { ...sample, lyric: "测试文本" }, { ...sample, lyric: "[00:01]\n[00:03]" },
-    { ...sample, lyric: "[00:70]时间无效" }, { ...sample, lyric: 42 },
+    null, { ...sample, noLyric: true }, { ...sample, uncollected: true }, { ...sample, pureMusic: true },
+    { ...sample, lrc: null }, { ...sample, lrc: "测试文本" }, { ...sample, lrc: "[00:01]\n[00:03]" },
+    { ...sample, lrc: "[00:70]时间无效" }, { ...sample, lrc: 42 },
   ]) expect(await load(async () => response(data))).toBeUndefined();
 });
 
 test("missing, malformed and untimed translations do not replace the authorized original", async () => {
-  for (const transLyric of [null, {}, { ...sample, restricted: true }, "没有时间戳"]) {
-    const doc = await load(async () => response({ ...sample, transLyric }));
+  for (const tlyric of [null, {}, { ...sample, restricted: true }, "没有时间戳"]) {
+    const doc = await load(async () => response({ ...sample, tlyric }));
     expect(doc?.lines[0].text).toBe("测试甲");
     expect(doc?.lines[0].translation).toBeUndefined();
   }
@@ -73,7 +73,7 @@ test("invalid IDs fail before I/O and the transport rejects redirects, HTML and 
 });
 
 test("response and individual document sizes stay bounded without relying on Content-Length", async () => {
-  const huge = { ...sample, lyric: sample.lyric + "\n" + "x".repeat(1_048_576) };
+  const huge = { ...sample, lrc: sample.lrc + "\n" + "x".repeat(1_048_576) };
   expect(await load(async () => response(huge))).toBeUndefined();
   const body = new Response("{}", { headers: { "content-length": "8000000" } });
   await expect(load(async () => body)).rejects.toMatchObject({ reason: "limit" });

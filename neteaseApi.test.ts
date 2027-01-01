@@ -33,7 +33,7 @@ test("session, search and playback calls sign just their own payload and post on
       { accessToken: guest, refreshToken: "PRIVATE" }, { uniKey: key, qrCodeUrl: "https://163cn.tv/test" },
       { status: 803, accessToken: { accessToken: "test-new", expireTime: 90, refreshToken: "PRIVATE" } },
       { records: [entry] }, { id, originalId: 49, playUrl: "PRIVATE" }, { url: link, freeTrail: null },
-      { songId: id, lyric: "[00:01]测试行", transLyric: "[00:01.01]Test" },
+      { songId: id, lrc: "[00:01]测试行", tlyric: "[00:01.01]Test" },
     ][requests.length];
     requests.push([String(url), opts]);
     return Response.json({ code: 200, subCode: null, data });
@@ -61,7 +61,7 @@ test("session, search and playback calls sign just their own payload and post on
   ]);
   expect(requests.map(r => r[0])).toEqual([
     "oauth2/login/anonymous", "user/oauth2/qrcodekey/get/v2", "oauth2/device/login/qrcode/get",
-    "search/song/get/v3", "song/detail/get/v2", "song/playurl/get/v2", "song/lyric/get/v2",
+    "search/song/get/v3", "song/detail/get/v2", "song/playurl/get/v2", "song/lyric/word/by/word/get",
   ].map(path => "https://openapi.music.163.com/openapi/music/basic/" + path));
   for (const [, opts] of requests) {
     expect(opts?.method).toBe("POST");
@@ -181,9 +181,9 @@ test("trial access requires a bounded interval with no conflicting metadata", as
 
 test("only timed original lyrics for the requested song can supply cues", async () => {
   const lyrics = (data: unknown) => api(data).lyrics(handle, guest, id, signal());
-  const sheet = { songId: id, lyric: "[00:02]测试" };
-  for (const data of [{ ...sheet, noLyric: true }, { ...sheet, pureMusic: true }, { lyric: "测试" },
-    { transLyric: sheet.lyric }, { lyric: 1 }, { lyric: "[00:02]\n[00:03]" }]) {
+  const sheet = { songId: id, lrc: "[00:02]测试" };
+  for (const data of [{ ...sheet, noLyric: true }, { ...sheet, pureMusic: true }, { lrc: "测试" },
+    { tlyric: sheet.lrc }, { lrc: 1 }, { lrc: "[00:02]\n[00:03]" }]) {
     expect(await lyrics(data)).toBeUndefined();
   }
   await fails(lyrics({ ...sheet, songId: "wrong" }), "format");
@@ -307,4 +307,26 @@ test("the selected tier is requested once and only the delivered format and bitr
   expect(await stream({ url: link, br: -1, type: "PRIVATE", level: "PRIVATE" })).toEqual({ url: link });
   expect(await stream({ url: link, level: "hi-res", br: 2800000, type: "flac" }))
     .toMatchObject({ quality: "hires", bitrate: 2800000, format: "flac" });
+});
+
+test("word timings are absolute and translation follows the selected timeline within one response", async () => {
+  let calls = 0;
+  const sheet = { start: 1200, duration: 1000, words: [
+    { suspend: 1200, duration: 300, words: "甲" }, { suspend: 1600, duration: 500, words: "乙" },
+  ] };
+  const data = { songId: id, lyrics: [sheet], ytlrcs: "[00:01.20]A", lrc: "[00:02]丙", tlyric: "[00:02]B" };
+  const a = new NetEaseApi(signer, async () => {
+    calls++;
+    return Response.json({ code: 200, data });
+  });
+  const doc = await a.lyrics(handle, guest, id, signal());
+  expect(doc?.lines[0]).toMatchObject({ start: 1.2, end: 2.2, text: "甲乙", translation: "A" });
+  expect(doc?.lines[0].words).toEqual([{ text: "甲", start: 1.2, end: 1.5 }, { text: "乙", start: 1.6, end: 2.1 }]);
+  expect(doc?.index(2.2)).toBe(-1);
+  expect(calls).toBe(1);
+  for (const bad of [-1, 100, 1300, 2001]) {
+    const invalid = { ...sheet, words: [sheet.words[0], { ...sheet.words[1], suspend: bad }] };
+    const plain = await api({ ...data, lyrics: [invalid] }).lyrics(handle, guest, id, signal());
+    expect(plain?.lines[0]).toMatchObject({ start: 2, text: "丙", translation: "B", words: [] });
+  }
 });

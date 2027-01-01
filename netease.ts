@@ -4,7 +4,8 @@ import { SourceError, type Stream } from "./host/audioSource";
 import { cloudID, openID, trackSource, type Track } from "./host/media";
 import { ApiError, type NetEaseApi, type OpenSong } from "./neteaseApi";
 import type { LyricDocument } from "./host/lyrics";
-import type { SourcePageRows } from "./host/source";
+import type { MediaQuery, SourcePageRows } from "./host/source";
+import { matchTrack } from "./matching";
 
 type API = Pick<NetEaseApi, "guest" | "qr" | "poll" | "search" | "detail" | "stream" | "lyrics">;
 type Access = { open(path: string): Promise<string>; close(handle: string): void; qr(text: string): string };
@@ -332,6 +333,19 @@ export class NetEaseSession {
       const id = await this.identify(auth, track, request);
       this.requireOnline(request);
       return this.api.stream(auth.handle, auth.token, id, request, quality);
+    });
+  }
+
+  async findLyrics(query: MediaQuery, signal: AbortSignal) {
+    if (!this.online() || !this.auth) return;
+    return this.request(signal, async ({ handle, token }, child) => {
+      const match = await matchTrack(query, child, async (keyword, offset, limit) => {
+        const page = await this.api.search(handle, token, keyword, offset, limit, child);
+        return { ...page, rows: page.rows.map(project) };
+      });
+      this.requireOnline(child);
+      const key = match && openID(match);
+      if (key) return this.api.lyrics(handle, token, key, child);
     });
   }
 

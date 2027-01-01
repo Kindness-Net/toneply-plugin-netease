@@ -2,7 +2,8 @@ import type { Stream } from "./host/audioSource";
 import { qualityRequest, rendition } from "./quality";
 import { NetEaseCatalog, searchCursor } from "./catalog";
 import type { SourcePageRows } from "./host/source";
-import { LyricDocument } from "./host/lyrics";
+import type { LyricDocument } from "./host/lyrics";
+import { timedText } from "./timedText";
 
 export type ApiReason = "denied" | "signIn" | "network" | "expired" | "format" | "unavailable" | "limit";
 
@@ -50,7 +51,7 @@ const paths = {
   search: "search/song/get/v3",
   detail: "song/detail/get/v2",
   stream: "song/playurl/get/v2",
-  lyrics: "song/lyric/get/v2",
+  lyrics: "song/lyric/word/by/word/get",
 };
 type Operation = keyof typeof paths;
 const maxBytes = 2 * 1024 * 1024;
@@ -106,7 +107,7 @@ function subcodes(record: Row) {
   }
 }
 
-async function read(response: Response, signal: AbortSignal): Promise<Row> {
+async function read(response: Response, signal: AbortSignal, operation: Operation): Promise<Row> {
   const length = response.headers.get("content-length");
   if (length !== null && !/^\d+$/.test(length)) fail("format");
   if (Number(length) > maxBytes) fail("limit");
@@ -138,11 +139,14 @@ async function read(response: Response, signal: AbortSignal): Promise<Row> {
   const code = numberCode(envelope.code);
   if (code !== 200) failure(code);
   subcodes(envelope);
+  if (envelope.needLogin) fail("signIn");
+  if (!visible(envelope)) fail("denied");
+  if (operation === "lyrics" && envelope.data === null) return { noLyric: true };
   const data = row(envelope.data);
   if (!data) fail(envelope.data === null ? "unavailable" : "format");
   subcodes(data);
-  if (envelope.needLogin || data.needLogin) fail("signIn");
-  if (!visible(envelope) || !visible(data)) fail("denied");
+  if (data.needLogin) fail("signIn");
+  if (!visible(data)) fail("denied");
   return data;
 }
 
@@ -269,7 +273,7 @@ export class NetEaseApi {
         active(controller.signal);
         if (response.redirected || (response.url && response.url !== url)) fail("format");
         if (response.status !== 200) failure(response.status, true);
-        return await read(response, controller.signal);
+        return await read(response, controller.signal, operation);
       } finally {
         if (response.body && !response.body.locked) void response.body.cancel().catch(() => {});
       }
@@ -362,8 +366,6 @@ export class NetEaseApi {
 
   async lyrics(handle: string, token: string, id: string, signal: AbortSignal): Promise<LyricDocument | undefined> {
     const data = await this.song("lyrics", handle, token, id, signal);
-    if (data.noLyric || data.pureMusic || data.uncollected || typeof data.lyric !== "string") return;
-    const document = new LyricDocument(data.lyric, typeof data.transLyric === "string" ? data.transLyric : undefined);
-    return document.lines.length ? document : undefined;
+    return timedText(data);
   }
 }

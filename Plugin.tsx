@@ -61,6 +61,7 @@ export default function activate(api: SourceHost) {
     qualities, requiresAccount: ["stream", "lyrics"],
     resolve: (...args) => session.resolve(...args),
     lyrics: (...args) => session.lyrics(...args),
+    findLyrics: (query, signal) => session.findLyrics(query, signal),
     artwork: (src, pixels) => src + "?param=" + pixels + "y" + pixels,
     url: (kind, id) => Number.isSafeInteger(id) && id > 0 ? "https://music.163.com/" + kind + "?id=" + id : undefined,
     settings: kit => accountSettings(api, session, kit),
