@@ -76,7 +76,7 @@ test("PKCS#1 and PKCS#8 accept Base64 or PEM and clear the selected bytes immedi
   }
 });
 
-test("all seven operations sign sorted UTF-8 fields before form encoding", async () => {
+test("OpenAPI operations sign sorted UTF-8 fields before form encoding", async () => {
   const pair = await keyPair();
   const input = encode(profile(await material(pair)));
   const signer = new NetEaseSigner(async () => input);
@@ -89,7 +89,12 @@ test("all seven operations sign sorted UTF-8 fields before form encoding", async
     ["poll", { key: "poll_1" }, { key: "poll_1", clientId: appId }],
     ["search", options, { ...options, qualityFlag: true }],
     ["detail", { songId }, { songId, withUrl: false }],
-    ["stream", { songId }, { songId, bitrate: 320 }],
+    ["stream", { songId, quality: "standard" }, { songId, bitrate: 128 }],
+    ["stream", { songId, quality: "higher" }, { songId, bitrate: 192 }],
+    ["stream", { songId, quality: "exhigh" }, { songId, bitrate: 320 }],
+    ["stream", { songId, quality: "lossless" }, { songId, bitrate: 999 }],
+    ["stream", { songId, quality: "hires" }, { songId, bitrate: 1999 }],
+    ...["jymaster", "jyeffect", "sky", "vivid"].map(level => ["stream", { songId, quality: level }, { songId, level }] as const),
     ["lyrics", { songId }, { songId }],
   ] as const) {
     const access = operation === "guest" ? "" : token;
@@ -192,6 +197,7 @@ test("the signer accepts no extra fields, arbitrary messages or caller-supplied 
     ["other", "{}"], ["constructor", "{}"], ["guest", "[]"], ["guest", '{"clientId":"other"}'],
     ["qr", '{"type":1}'], ["poll", '{"key":""}'], ["poll", '{"key":"x","key":"y"}'],
     ["detail", '{"songId":"x","withUrl":true}'], ["stream", '{"songId":"x","bitrate":128}'],
+    ["stream", '{"songId":"x","quality":"bad"}'], ["stream", '{"songId":"x","quality":"sky","effects":"abc"}'],
     ["lyrics", '{"songId":33}'], ["lyrics", '{"songId":"x&y"}'], ["lyrics", '{"songId":""}'],
     ["lyrics", JSON.stringify({ songId: "x".repeat(257) })], ["guest", "{}".padEnd(4097)],
     ...[{ keyword: "" }, { offset: 1.2 }, { offset: -1 }, { offset: 2147483648 },

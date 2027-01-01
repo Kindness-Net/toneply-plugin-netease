@@ -1,4 +1,5 @@
 import { batch, signal } from "nsh";
+import { qualityRequest } from "./quality";
 import { SourceError, type Stream } from "./host/audioSource";
 import { cloudID, openID, trackSource, type Track } from "./host/media";
 import { ApiError, type NetEaseApi, type OpenSong } from "./neteaseApi";
@@ -327,10 +328,10 @@ export class NetEaseSession {
 
   resolve(track: Track, signal: AbortSignal, quality?: string): Promise<Stream> {
     return this.request(signal, async (auth, request) => {
-      if (quality !== undefined) throw new SourceError("unavailable");
+      if (quality !== undefined && !qualityRequest(quality)) throw new SourceError("unavailable");
       const id = await this.identify(auth, track, request);
       this.requireOnline(request);
-      return this.api.stream(auth.handle, auth.token, id, request);
+      return this.api.stream(auth.handle, auth.token, id, request, quality);
     });
   }
 

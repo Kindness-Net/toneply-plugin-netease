@@ -1,3 +1,4 @@
+import { qualities } from "./quality";
 import { matchTrack } from "./matching";
 import type { SourceHost } from "./host/source";
 import { CatalogError, NetEaseCatalog, shareHosts } from "./catalog";
@@ -28,6 +29,9 @@ export default function activate(api: SourceHost) {
     categories: ["全部", "华语", "流行", "独立", "轻音乐", "摇滚", "民谣", "电子", "爵士", "古典", "日语", "欧美"],
     locales: { en: {
       name: "NetEase Cloud Music", home: "NetEase picks", "热门歌单": "Popular playlists",
+      "标准 · 128 kbps": "Standard · 128 kbps", "较高 · 192 kbps": "High · 192 kbps",
+      "极高 · 320 kbps": "Very high · 320 kbps", "无损": "Lossless", "高清臻音": "Enhanced audio",
+      "超清母带": "Studio master", "沉浸环绕声": "Immersive surround", "臻音全景声": "Vivid audio",
       "page.mandarin": "Chinese music", "page.indie": "Indie", "page.easy": "Easy listening",
       "华语": "Chinese music", "独立": "Indie", "轻音乐": "Easy listening",
     } },
@@ -54,7 +58,7 @@ export default function activate(api: SourceHost) {
       disconnect: () => session.disconnect(), cancelScan: () => session.cancelScan(),
       search: (...args) => session.search(...args),
     },
-    requiresAccount: ["stream", "lyrics"],
+    qualities, requiresAccount: ["stream", "lyrics"],
     resolve: (...args) => session.resolve(...args),
     lyrics: (...args) => session.lyrics(...args),
     artwork: (src, pixels) => src + "?param=" + pixels + "y" + pixels,

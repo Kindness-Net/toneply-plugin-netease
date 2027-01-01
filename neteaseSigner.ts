@@ -1,3 +1,5 @@
+import { qualityRequest } from "./quality";
+
 // The reader owns the user grant. This class never stores a path, key text,
 // authentication token or completed request. WebCrypto owns the signing key.
 const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
@@ -178,13 +180,17 @@ function business(app: string, operation: string, payload: string) {
         fail("ERR_PROFILE_REQUEST");
       return { keyword, limit, offset, qualityFlag: true };
     }
+    case "stream": {
+      const { songId, quality } = object(payload, ["songId", "quality"]);
+      const spec = qualityRequest(quality);
+      if (!opaque(songId, 256) || !spec) fail("ERR_PROFILE_REQUEST");
+      return { songId, ...spec };
+    }
     case "detail":
-    case "stream":
     case "lyrics": {
       const { songId } = object(payload, ["songId"]);
       if (!opaque(songId, 256)) fail("ERR_PROFILE_REQUEST");
       if (operation === "detail") return { songId, withUrl: false };
-      if (operation === "stream") return { songId, bitrate: 320 };
       return { songId };
     }
     default: fail("ERR_PROFILE_REQUEST");

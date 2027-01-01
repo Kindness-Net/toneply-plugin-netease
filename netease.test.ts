@@ -524,9 +524,22 @@ test("foreign public and opaque IDs cannot use NetEase's cached matches or autho
     await fails(session.resolve(track, signal()), "unmatched");
     await fails(session.lyrics(track, signal()), "unmatched");
   }
-  await fails(session.resolve(publicTrack, signal(), "lossless"), "unavailable");
+  await fails(session.resolve(publicTrack, signal(), "invalid"), "unavailable");
   expect(calls).toEqual(["guest h1", "search"]);
   session.disconnect();
   expect(await session.lyrics(publicTrack, signal())).toBeUndefined();
   expect(calls).toEqual(["guest h1", "search"]);
+});
+
+test("a quality restriction ends playback without another request or a new session", async () => {
+  const { session, api, calls } = fixture();
+  await session.connect(file);
+  api.stream = async (_, __, ___, ____, tier) => {
+    calls.push("requested " + tier);
+    throw new ApiError("denied");
+  };
+  await fails(session.resolve({ ...publicTrack, id: "netease-open:" + id }, signal(), "lossless"), "denied");
+  expect(calls).toEqual(["guest h1", "requested lossless"]);
+  expect(session.status()).toBe("guest");
+  session.disconnect();
 });

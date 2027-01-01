@@ -26,7 +26,7 @@ async function fails(promise: Promise<unknown>, reason: ApiReason) {
   expect((String(error) + JSON.stringify(error)).includes("PRIVATE")).toBe(false);
 }
 
-test("all seven OpenAPI calls sign just their own payload and post only the encoded form", async () => {
+test("session, search and playback calls sign just their own payload and post only the encoded form", async () => {
   const signed: string[][] = [], requests: [string, RequestInit | undefined][] = [];
   const a = new NetEaseApi({ async form(...args) { signed.push(args); return form; } }, async (url, opts) => {
     const data = [
@@ -55,7 +55,9 @@ test("all seven OpenAPI calls sign just their own payload and post only the enco
     [handle, "guest", "{}", ""], [handle, "qr", "{}", guest],
     [handle, "poll", JSON.stringify({ key }), guest],
     [handle, "search", JSON.stringify({ keyword: "测 & 试", limit: 4, offset: 8 }), guest],
-    ...["detail", "stream", "lyrics"].map(op => [handle, op, JSON.stringify({ songId: id }), guest]),
+    [handle, "detail", JSON.stringify({ songId: id }), guest],
+    [handle, "stream", JSON.stringify({ songId: id, quality: "exhigh" }), guest],
+    [handle, "lyrics", JSON.stringify({ songId: id }), guest],
   ]);
   expect(requests.map(r => r[0])).toEqual([
     "oauth2/login/anonymous", "user/oauth2/qrcodekey/get/v2", "oauth2/device/login/qrcode/get",
@@ -289,4 +291,20 @@ test("a late response after a canceled request is discarded without consuming it
   release(new Response(new ReadableStream<Uint8Array>({ cancel() { canceled = true; } })));
   await Promise.resolve();
   expect(canceled).toBe(true);
+});
+
+test("the selected tier is requested once and only the delivered format and bitrate are displayed", async () => {
+  const selected: string[] = [];
+  const a = new NetEaseApi({ async form(_handle, _operation, payload) {
+    selected.push(JSON.parse(payload).quality);
+    return form;
+  } }, async () => Response.json({ code: 200, data: { url: link, level: "exhigh", br: 320000, type: "MP3" } }));
+  expect(await a.stream(handle, guest, id, signal(), "hires")).toEqual({
+    url: link, quality: "exhigh", bitrate: 320000, format: "mp3",
+  });
+  await fails(a.stream(handle, guest, id, signal(), "unknown"), "unavailable");
+  expect(selected).toEqual(["hires"]);
+  expect(await stream({ url: link, br: -1, type: "PRIVATE", level: "PRIVATE" })).toEqual({ url: link });
+  expect(await stream({ url: link, level: "hi-res", br: 2800000, type: "flac" }))
+    .toMatchObject({ quality: "hires", bitrate: 2800000, format: "flac" });
 });

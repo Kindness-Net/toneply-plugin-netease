@@ -1,3 +1,5 @@
+import type { Stream } from "./host/audioSource";
+import { qualityRequest, rendition } from "./quality";
 import { NetEaseCatalog, searchCursor } from "./catalog";
 import type { SourcePageRows } from "./host/source";
 import { LyricDocument } from "./host/lyrics";
@@ -335,10 +337,11 @@ export class NetEaseApi {
   }
 
   private async song(operation: "detail" | "stream" | "lyrics", handle: string, token: string, id: string,
-    signal: AbortSignal) {
+    signal: AbortSignal, quality?: string) {
     active(signal);
     if (!opaque(id)) fail("format");
-    const data = await this.call(handle, token, operation, { songId: id }, signal);
+    const payload = operation === "stream" ? { songId: id, quality } : { songId: id };
+    const data = await this.call(handle, token, operation, payload, signal);
     if ((data.songId != null && data.songId !== id) ||
         (operation === "detail" && data.id != null && data.id !== id)) fail("format");
     return data;
@@ -348,13 +351,13 @@ export class NetEaseApi {
     return originalId(await this.song("detail", handle, token, id, signal));
   }
 
-  async stream(handle: string, token: string, id: string, signal: AbortSignal):
-    Promise<{ url: string; preview?: Preview }> {
-    const data = await this.song("stream", handle, token, id, signal);
+  async stream(handle: string, token: string, id: string, signal: AbortSignal, quality = "exhigh"): Promise<Stream> {
+    if (!qualityRequest(quality)) fail("unavailable");
+    const data = await this.song("stream", handle, token, id, signal, quality);
     if ((data.playFlag !== undefined && data.playFlag !== true) || data.plLevel === "none") fail("denied");
     const preview = previewOf(data);
     const url = audioURL(data.url);
-    return preview ? { url, preview } : { url };
+    return { url, ...rendition(data), ...(preview ? { preview } : {}) };
   }
 
   async lyrics(handle: string, token: string, id: string, signal: AbortSignal): Promise<LyricDocument | undefined> {
