@@ -164,6 +164,18 @@ function business(app: string, operation: string, payload: string) {
   if (typeof payload !== "string" || payload.length > 4096 || encoder.encode(payload).length > 4096)
     fail("ERR_PROFILE_REQUEST");
   switch (operation) {
+    case "personalized":
+      object(payload, []);
+      return { limit: 12, qualityFlag: true };
+    case "stations":
+      object(payload, []);
+      return { categoryMode: "moreScene" };
+    case "roaming": {
+      const { type, code } = object(payload, ["type", "code"]);
+      if ((type !== "mode" && type !== "scene") || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(code))
+        fail("ERR_PROFILE_REQUEST");
+      return { type, code, limit: 3, withPlayUrl: false };
+    }
     case "like": {
       const { songId, isLike } = object(payload, ["songId", "isLike"]);
       if (!opaque(songId, 256) || typeof isLike !== "boolean") fail("ERR_PROFILE_REQUEST");

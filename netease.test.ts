@@ -710,3 +710,32 @@ test("cloud writes cannot use guest credentials or repeat a denied change", () =
   expect(tokens).toEqual([member]);
   session.disconnect();
 }));
+
+test("personalized picks, default FM and explicit scene selection share the member session, never media URLs", () => withClock(async advance => {
+  const { session, api, actions } = await signedIn(advance);
+  const chosen: unknown[] = [];
+  api.library = async (_, token, op, payload) => {
+    expect(token).toBe(member);
+    if (op === "stations") return { categoryList: [
+      { type: "mode", detailList: [{ code: "DEFAULT", title: "默认" }] },
+      { type: "scene", detailList: [{ code: "RELAX", title: "放松", subTitle: "片刻" },
+        { code: "RELAX", title: "重复" }, { code: "untrusted?", title: "不可用" }] },
+    ] };
+    if (op === "personalized") return { title: "私人推荐", songListVos: [sampleRecord] };
+    chosen.push(payload);
+    return { records: [sampleRecord, sampleRecord, { ...sampleRecord, id: "removed", visible: false }] };
+  };
+  expect((await session.personalized(signal())).sections[0].tracks?.length).toBe(1);
+  await fails(actions.stationNext!({ id: "scene-RELAX" }, signal()), "unavailable");
+  const stations = await actions.stations!({ offset: 0 }, signal());
+  expect(stations.rows.map(item => item.id)).toEqual(["mode-DEFAULT", "scene-RELAX"]);
+  const next = await actions.stationNext!({ id: "scene-RELAX" }, signal());
+  expect(next.length).toBe(1);
+  expect(JSON.stringify(next)).not.toContain("PRIVATE");
+  expect((await actions.fm!({}, signal()))[0].id).toBe(openTrack.id);
+  expect(chosen).toEqual([{ type: "scene", code: "RELAX" }, { type: "mode", code: "DEFAULT" }]);
+  session.signOut();
+  await fails(actions.fm!({}, signal()), "signIn");
+  await fails(session.personalized(signal()), "signIn");
+  session.disconnect();
+}));

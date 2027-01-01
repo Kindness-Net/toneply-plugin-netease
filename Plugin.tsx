@@ -14,6 +14,8 @@ const pages = [
   { id: "easy", title: "轻音乐" },
 ] as const;
 
+const memberPages = [{ id: "personal", title: "私人定制" }, ...pages] as const;
+
 export default function activate(api: SourceHost) {
   if (api.runtime !== "sources") throw new Error("请使用支持多音源的 Toneply 客户端。");
   let active = true;
@@ -24,7 +26,8 @@ export default function activate(api: SourceHost) {
     expired => { if (active) api.changed(key, expired); }, online, catalog);
   const deactivate = () => { catalog.cancelAll(); session.disconnect(); };
   const unregister = api.register({
-    runtime: "sources", key, name: "网易云音乐", shareHosts, catalog, pages, deactivate,
+    runtime: "sources", key, name: "网易云音乐", shareHosts, catalog, deactivate,
+    get pages() { return session.status() === "member" ? memberPages : pages; },
     description: "可浏览公开曲库。在线播放和歌词需要开放平台授权。",
     categories: ["全部", "华语", "流行", "独立", "轻音乐", "摇滚", "民谣", "电子", "爵士", "古典", "日语", "欧美"],
     locales: { en: {
@@ -32,6 +35,7 @@ export default function activate(api: SourceHost) {
       "标准 · 128 kbps": "Standard · 128 kbps", "较高 · 192 kbps": "High · 192 kbps",
       "极高 · 320 kbps": "Very high · 320 kbps", "无损": "Lossless", "高清臻音": "Enhanced audio",
       "超清母带": "Studio master", "沉浸环绕声": "Immersive surround", "臻音全景声": "Vivid audio",
+      "page.personal": "Made for you", "私人定制": "Made for you", "为你推荐": "Recommended for you",
       "page.mandarin": "Chinese music", "page.indie": "Indie", "page.easy": "Easy listening",
       "华语": "Chinese music", "独立": "Indie", "轻音乐": "Easy listening",
     } },
@@ -46,6 +50,7 @@ export default function activate(api: SourceHost) {
     actions: {
       ...session.libraryActions(),
       async home({ page }, signal) {
+        if (page === "personal") return session.personalized(signal);
         const section = pages.find(item => item.id === page);
         if (page !== undefined && !section) throw new CatalogError("missing", "此栏目不存在。");
         const lists = await catalog.recommendations(12, section?.title, signal);
@@ -60,7 +65,7 @@ export default function activate(api: SourceHost) {
       search: (...args) => session.search(...args),
     },
     qualities, requiresAccount: ["stream", "lyrics", "playlists", "playlist", "liked", "recent",
-      "like", "addToPlaylist", "removeFromPlaylist"],
+      "like", "addToPlaylist", "removeFromPlaylist", "fm", "stations", "stationNext"],
     resolve: (...args) => session.resolve(...args),
     lyrics: (...args) => session.lyrics(...args),
     findLyrics: (query, signal) => session.findLyrics(query, signal),

@@ -297,6 +297,10 @@ export class NetEaseSession {
     });
   }
 
+  personalized(signal: AbortSignal) {
+    return this.cloud(signal, (lib, ctx) => lib.personalized(ctx));
+  }
+
   libraryActions(): SourceActions {
     return {
       profile: async (_, signal) => {
@@ -308,6 +312,12 @@ export class NetEaseSession {
         if (this.status() === "member") this.signOut();
         else this.disconnect();
       },
+      fm: (_, signal) => this.cloud(signal, (lib, ctx) => lib.roaming(ctx)),
+      stations: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.stations(ctx, offset)),
+      stationNext: ({ id }, signal) => this.cloud(signal, (lib, ctx) => {
+        if (!id) throw new SourceError("format");
+        return lib.roaming(ctx, id);
+      }),
       like: ({ id, on }, signal) => this.cloud(signal, (lib, ctx) => lib.like(ctx, id, on)),
       addToPlaylist: ({ id, trackId }, signal) => this.cloud(signal, (lib, ctx) => lib.edit(ctx, id, trackId)),
       removeFromPlaylist: ({ id, trackId, index }, signal) => this.cloud(signal, (lib, ctx) => {

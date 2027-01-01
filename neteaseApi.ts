@@ -45,6 +45,9 @@ type Preview = { start: number; end: number };
 
 const endpoint = "https://openapi.music.163.com/openapi/music/basic/";
 const libraryPaths = {
+  personalized: "recommend/style/songlist/get",
+  stations: "private/fm/roaming/category",
+  roaming: "private/fm/roaming/song/list",
   like: "playlist/song/like/v2",
   addSong: "playlist/song/batch/like",
   removeSong: "playlist/song/batch/delete",
@@ -155,6 +158,11 @@ async function read(response: Response, signal: AbortSignal, operation: Operatio
   subcodes(envelope);
   if (envelope.needLogin) fail("signIn");
   if (!visible(envelope)) fail("denied");
+  if (operation === "roaming") {
+    if (envelope.data === null) fail("unavailable");
+    if (!Array.isArray(envelope.data) || envelope.data.length > 3) fail("format");
+    return { records: envelope.data };
+  }
   if (operation === "like" || operation === "addSong" || operation === "removeSong") {
     if (envelope.failData != null || envelope.success === false) fail("denied");
     if (envelope.data === true || (operation === "like" && envelope.data === null)) return {};

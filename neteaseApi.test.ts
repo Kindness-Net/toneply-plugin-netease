@@ -357,3 +357,11 @@ test("library writes require operation-specific success shapes and reject partia
   expect(await api(null).library(handle, guest, "like", flag, signal())).toEqual({});
   await fails(api(null, { subCode: 10004 }).library(handle, guest, "like", flag, signal()), "denied");
 });
+
+test("only FM accepts a short data array and never ignores a provider refusal", async () => {
+  const request = { type: "mode", code: "DEFAULT" };
+  expect(await api([entry]).library(handle, guest, "roaming", request, signal())).toEqual({ records: [entry] });
+  await fails(api([entry]).library(handle, guest, "created", {}, signal()), "format");
+  await fails(api([entry], { needLogin: true }).library(handle, guest, "roaming", request, signal()), "signIn");
+  await fails(api(Array(4).fill(entry)).library(handle, guest, "roaming", request, signal()), "format");
+});

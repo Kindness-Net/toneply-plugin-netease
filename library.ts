@@ -1,4 +1,4 @@
-import type { CloudList, SourcePageRows, SourceProfile } from "./host/source";
+import type { CloudList, Show, SourceHome, SourcePageRows, SourceProfile } from "./host/source";
 import type { Track } from "./host/media";
 import { SourceError } from "./host/audioSource";
 import type { LibraryOperation } from "./neteaseApi";
@@ -58,13 +58,49 @@ export class CloudLibrary {
   private cursor?: LibraryCursor;
   private readonly lists = new Map<string, CloudList>();
   private star?: string;
+  private scenes = new Map<string, { type: string; code: string }>();
   private displayed?: { list: string; ids: string[]; next: number };
 
   clear() {
     this.cursor = undefined;
     this.lists.clear();
     this.star = undefined;
+    this.scenes.clear();
     this.displayed = undefined;
+  }
+
+  async personalized(ctx: LibraryContext): Promise<SourceHome> {
+    const data = await ctx.call("personalized", {});
+    const songs = tracks(ctx, data.songListVos, 12).rows;
+    return { title: "私人定制", sections: [{ title: label(data.title) || "为你推荐", tracks: songs }] };
+  }
+
+  async stations(ctx: LibraryContext, offset: number): Promise<SourcePageRows<Show>> {
+    if (start(offset)) return { rows: [], nextOffset: offset, more: false };
+    const data = await ctx.call("stations", {});
+    const rows: Show[] = [];
+    const scenes = new Map<string, { type: string; code: string }>();
+    for (const raw of entries(data.categoryList, 20)) {
+      const group = record(raw), type = group.type;
+      if (type !== "scene" && type !== "mode") continue;
+      for (const value of entries(group.detailList, 150)) {
+        const item = record(value), code = item.code, title = label(item.title);
+        if (!title || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(code)) continue;
+        const id = type + "-" + code;
+        if (scenes.has(id) || scenes.size >= 250) continue;
+        scenes.set(id, { type, code });
+        rows.push({ id, title, subtitle: label(item.subTitle) });
+      }
+    }
+    this.scenes = scenes;
+    return { rows, nextOffset: rows.length, more: false };
+  }
+
+  async roaming(ctx: LibraryContext, id?: string): Promise<Track[]> {
+    const selection = id === undefined ? { type: "mode", code: "DEFAULT" } : this.scenes.get(id);
+    if (!selection) throw new SourceError("unavailable");
+    const data = await ctx.call("roaming", selection);
+    return tracks(ctx, data.records, 3).rows;
   }
 
   async profile(ctx: LibraryContext): Promise<SourceProfile> {
