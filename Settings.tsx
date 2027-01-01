@@ -53,8 +53,8 @@ export function accountSettings(api: SourceHost, music: NetEaseSession, kit: Set
       }>
         <View style={{ ...row, gap: 6 }}>
           <If when={!music.scanning()}>
-            <Pill id="music-login" height={29} font={12} text={member() ? "退出账号" : "扫码登录"} primary={!member()}
-              onPress={() => { if (member()) music.signOut(); else void music.startScan(); }} />
+            <Pill id="music-login" height={29} font={12} text={member() ? "切回游客" : "扫码登录"} primary={!member()}
+              onPress={() => { if (member()) music.switchToGuest(); else void music.startScan(); }} />
           </If>
           <Pill id="disconnect-music" height={29} font={12} text="断开" onPress={() => music.disconnect()} />
         </View>

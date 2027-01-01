@@ -253,7 +253,7 @@ test("QR waits two seconds after each completed poll and sign-out restores guest
   expect(session.scanning()).toBe(false);
   sanitized(session.notice());
   await session.resolve(openTrack, signal());
-  session.signOut();
+  session.switchToGuest();
   expect(session.status()).toBe("guest");
   await session.resolve(openTrack, signal());
   expect(calls).toEqual(["guest h1", "qr " + guest, "poll " + guest + " " + qr.key,
@@ -347,7 +347,7 @@ test("a pending QR login cannot outlive the five-minute deadline", () => withClo
   expect(session.scanning()).toBe(false);
 }));
 
-test("expired member and sign-in challenges fall back to the original guest token", () => withClock(async advance => {
+test("expired member sessions never continue as a guest on later requests", () => withClock(async advance => {
   for (const reason of ["ttl", "expired", "signIn"] as const) {
     const { session, api, calls, closed, expirations } = fixture();
     await session.connect(file);
@@ -359,12 +359,13 @@ test("expired member and sign-in challenges fall back to the original guest toke
     if (reason === "ttl") await advance(10000);
     else api.stream = async () => { throw new ApiError(reason); };
     await fails(session.resolve(openTrack, signal()), reason === "ttl" ? "expired" : reason);
-    expect(session.status()).toBe("guest");
-    expect(closed).toEqual([]);
-    expect(expirations).toEqual(["guest"]);
+    expect(session.status()).toBe("disconnected");
+    expect(closed).toEqual(["h1"]);
+    expect(expirations).toEqual(["disconnected"]);
     api.stream = serve;
-    await session.resolve(openTrack, signal());
-    expect(calls.filter(call => call.startsWith("stream "))).toEqual(["stream " + guest + " " + id]);
+    await fails(session.resolve(openTrack, signal()), "setup");
+    expect(await session.lyrics(openTrack, signal())).toBeUndefined();
+    expect(calls.filter(call => call.startsWith("stream "))).toEqual([]);
   }
 }));
 
@@ -482,11 +483,11 @@ test("going offline during identity search prevents a subsequent request for aud
   }
 });
 
-test("late signed streams are rejected after disconnect or member sign-out", () => withClock(async advance => {
-  for (const action of ["disconnect", "signOut"] as const) {
+test("late streams are rejected after a disconnect or explicit guest switch", () => withClock(async advance => {
+  for (const action of ["disconnect", "switchToGuest"] as const) {
     const { session, api } = fixture();
     await session.connect(file);
-    if (action === "signOut") {
+    if (action === "switchToGuest") {
       await session.startScan();
       await advance(2000);
       expect(session.status()).toBe("member");
@@ -656,7 +657,8 @@ test("a logout cancels cloud work and the next account cannot resume a previous 
   expect(child?.aborted).toBe(true);
   pending.resolve({ songListVo: [sampleRecord] });
   await fails(job, "abort");
-  expect(session.status()).toBe("guest");
+  expect(session.status()).toBe("disconnected");
+  await session.connect(file);
   await session.startScan();
   await advance(2000);
   await fails(actions.playlists!({ offset: first.nextOffset! }, signal()), "unavailable");
@@ -705,7 +707,7 @@ test("cloud writes cannot use guest credentials or repeat a denied change", () =
   const like = () => actions.like!({ id: openTrack.id, on: true }, signal());
   await fails(like(), "denied");
   expect(session.status()).toBe("member");
-  session.signOut();
+  session.switchToGuest();
   await fails(like(), "signIn");
   expect(tokens).toEqual([member]);
   session.disconnect();
@@ -734,7 +736,7 @@ test("personalized picks, default FM and explicit scene selection share the memb
   expect(JSON.stringify(next)).not.toContain("PRIVATE");
   expect((await actions.fm!({}, signal()))[0].id).toBe(openTrack.id);
   expect(chosen).toEqual([{ type: "scene", code: "RELAX" }, { type: "mode", code: "DEFAULT" }]);
-  session.signOut();
+  session.switchToGuest();
   await fails(actions.fm!({}, signal()), "signIn");
   await fails(session.personalized(signal()), "signIn");
   session.disconnect();

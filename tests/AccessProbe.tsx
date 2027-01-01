@@ -125,7 +125,7 @@ export function AccessProbe({ keys }: { keys: string[] }) {
       await authenticated;
       check(!session.scanning() && !session.matrix().length);
       await search();
-      session.signOut();
+      session.switchToGuest();
       check(session.status() === "guest");
       await search();
       label.set("first");

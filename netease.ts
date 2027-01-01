@@ -186,15 +186,15 @@ export class NetEaseSession {
     return previous;
   }
 
-  private swap(handle: string, token: string, status: "guest" | "member", message: string, ttl?: number, expired = false) {
+  private swap(handle: string, token: string, status: "guest" | "member", message: string, ttl?: number) {
     this.clearRequests();
     this.auth = { handle, token, epoch: new AbortController() };
     this.expires = ttl ? Date.now() + ttl * 1000 : 0;
     batch(() => { this.status.set(status); this.notice.set(message); });
-    this.changed(expired);
+    this.changed();
   }
 
-  signOut() {
+  switchToGuest() {
     this.cancelScan();
     if (this.auth && this.status() === "member")
       this.swap(this.auth.handle, this.guest, "guest", "已退出个人账号，继续以游客身份使用。");
@@ -213,12 +213,11 @@ export class NetEaseSession {
 
   private expire(auth: Session) {
     if (auth !== this.auth) return;
-    if (this.status() === "member")
-      this.swap(auth.handle, this.guest, "guest", "登录已过期，请重新扫码。", undefined, true);
-    else {
-      this.disconnect(true);
-      this.notice.set("应用授权已失效，请重新选择授权文件。");
-    }
+    const member = this.status() === "member";
+    // Expiry terminates the session. Never send subsequent playback, lyrics
+    // or library requests using another identity.
+    this.disconnect(true);
+    this.notice.set(member ? "登录已过期，已断开连接。" : "应用授权已失效，请重新选择授权文件。");
   }
 
   private requireOnline(request: AbortSignal) {
@@ -309,8 +308,7 @@ export class NetEaseSession {
       },
       signOut: async (_, signal) => {
         live(signal);
-        if (this.status() === "member") this.signOut();
-        else this.disconnect();
+        this.disconnect();
       },
       fm: (_, signal) => this.cloud(signal, (lib, ctx) => lib.roaming(ctx)),
       stations: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.stations(ctx, offset)),
