@@ -1,214 +1,346 @@
-import type { CloudList, Show, SourceHome, SourcePageRows, SourceProfile } from "./host/source";
-import type { Track } from "./host/media";
 import { SourceError } from "./host/audioSource";
-import type { LibraryOperation } from "./neteaseApi";
+import type { CollectionRef, Track } from "./host/media";
+import type { CloudList, Show, SourceActions, SourcePageRows } from "./host/source";
+import { NetEaseCatalog } from "./catalog";
+import { list, positive, row, text } from "./eapi";
+import { mapSong, songIdOf, type NetEaseSession } from "./netease";
 
-type Row = Record<string, unknown>;
-const pageSize = 30;
+const pageSize = 50;
 
-export interface LibraryContext {
-  call(operation: LibraryOperation, payload: Row): Promise<Row>;
-  track(raw: unknown): Track | undefined;
-  songID(id: string): Promise<string>;
+function validNumericId(raw: string): number {
+  const n = positive(raw);
+  if (!n) throw new SourceError("unavailable");
+  return n;
 }
 
-function record(value: unknown) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
-}
-function entries(value: unknown, max = 500) {
-  if (!Array.isArray(value) || value.length > max) throw new SourceError("format");
+function validOffset(value: number): number {
+  if (!Number.isSafeInteger(value) || value < 0) throw new SourceError("format");
   return value;
 }
-function number(value: unknown) {
-  const n = typeof value === "string" && /^[0-9]{1,15}$/.test(value) ? Number(value) : value;
-  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+
+function validTitle(value: string): string {
+  const clean = text(value, 80);
+  if (!clean) throw new SourceError("format");
+  return clean;
 }
-function start(value: number) {
-  if (!Number.isSafeInteger(value) || value < 0 || value >= 100_000) throw new SourceError("format");
-  return value;
-}
-function label(value: unknown, limit = 240) {
-  return typeof value === "string" ? value.replace(/[\p{Cc}\p{Cs}\u202a-\u202e\u2066-\u2069]/gu, " ")
-    .trim().slice(0, limit).replace(/[\uD800-\uDBFF]$/, "") : "";
-}
-function identifier(value: unknown): value is string {
-  return typeof value === "string" && /^[A-Za-z0-9_+/=-]{1,256}$/.test(value);
-}
-function hasMore(data: Row, consumed: number, offset: number, total: unknown) {
-  if (!consumed) return false;
-  if (typeof data.hasMore === "boolean") return data.hasMore;
-  const count = number(total);
-  return count === undefined ? consumed >= pageSize : offset + consumed < count;
-}
-function tracks(context: LibraryContext, data: unknown, max = 500) {
-  const raw = entries(data, max);
-  const rows: Track[] = [];
-  const seen = new Set<string>();
-  for (const value of raw) {
-    const track = context.track(value);
-    if (!track || seen.has(track.id)) continue;
-    seen.add(track.id);
-    rows.push(track);
+
+async function fetchSongDetails(session: NetEaseSession, ids: number[], signal: AbortSignal): Promise<Track[]> {
+  if (!ids.length) return [];
+  const unique = [...new Set(ids)];
+  const found = new Map<number, Track>();
+  for (let at = 0; at < unique.length; at += 100) {
+    const batch = unique.slice(at, at + 100);
+    const body = await session.call("/api/v3/song/detail", {
+      c: JSON.stringify(batch.map(id => ({ id }))),
+    }, signal);
+    for (const item of list(body.songs)) {
+      const track = mapSong(item);
+      const id = track && songIdOf(track.id);
+      if (track && id) found.set(id, track);
+    }
   }
-  return { rows, consumed: raw.length };
+  return ids.map(id => found.get(id)).filter((t): t is Track => !!t);
 }
 
-type LibraryCursor = { next: number; offset: number; owned: boolean };
-export class CloudLibrary {
-  private cursor?: LibraryCursor;
-  private readonly lists = new Map<string, CloudList>();
-  private star?: string;
-  private scenes = new Map<string, { type: string; code: string }>();
-  private displayed?: { list: string; ids: string[]; next: number };
+function mapCloudList(raw: unknown, uid: number): CloudList | undefined {
+  const item = row(raw);
+  const id = positive(item.id);
+  const title = text(item.name, 200);
+  if (!id || !title) return;
+  const creatorId = positive(row(item.creator).userId ?? item.userId);
+  const owned = creatorId === uid;
+  const fixed = owned && Number(item.specialType) === 5;
+  return {
+    id: String(id),
+    title,
+    count: positive(item.trackCount) ?? 0,
+    owned,
+    ...(fixed ? { fixed: true } : {}),
+  };
+}
 
-  clear() {
-    this.cursor = undefined;
-    this.lists.clear();
-    this.star = undefined;
-    this.scenes.clear();
-    this.displayed = undefined;
+function mapAlbumCollection(raw: unknown): CollectionRef | undefined {
+  const item = row(raw);
+  const id = positive(item.id);
+  const title = text(item.name, 200);
+  if (!id || !title) return;
+  const artists = list(item.artists).map(a => text(row(a).name)).filter(Boolean).join(" / ");
+  return {
+    source: "netease",
+    kind: "album",
+    id,
+    title,
+    subtitle: artists || "网易云音乐",
+    count: positive(item.size) ?? 0,
+    artwork: NetEaseCatalog.artworkURL(text(item.picUrl)),
+  };
+}
+
+function mapShow(raw: unknown, subscribed = true): Show | undefined {
+  const item = row(raw);
+  const id = positive(item.id);
+  const title = text(item.name, 160);
+  if (!id || !title) return;
+  const subtitle = text(row(item.dj).nickname || item.desc, 160) || undefined;
+  return {
+    id: String(id),
+    title,
+    ...(subtitle ? { subtitle } : {}),
+    subscribed: item.subed !== undefined ? Boolean(item.subed) : subscribed,
+  };
+}
+
+function mapEpisode(raw: unknown): Track | undefined {
+  const program = row(raw);
+  const main = row(program.mainSong);
+  const id = positive(main.id);
+  const title = text(program.name) || text(main.name);
+  if (!id || !title) return;
+  const radio = row(program.radio);
+  const artist = text(row(program.dj).nickname) || text(radio.name) || "网易云播客";
+  const pic = text(program.coverUrl ?? radio.picUrl ?? row(main.album).picUrl);
+  const durationMs = positive(program.duration ?? main.duration) ?? 0;
+  return {
+    id: `netease:${id}`,
+    title,
+    artist,
+    album: text(radio.name),
+    artwork: NetEaseCatalog.artworkURL(pic),
+    duration: durationMs / 1000,
+  };
+}
+
+export function createLibraryActions(session: NetEaseSession): Partial<SourceActions> {
+  let likeCache: { uid: number; at: number; ids: number[] } | undefined;
+
+  async function likedIds(signal: AbortSignal): Promise<number[]> {
+    const me = session.requireMember();
+    if (likeCache && likeCache.uid === me.uid && Date.now() - likeCache.at < 60_000) {
+      return likeCache.ids;
+    }
+    const body = await session.call("/api/song/like/get", { uid: me.uid }, signal, true);
+    const ids = list(body.ids).map(positive).filter((n): n is number => !!n);
+    if (session.account()?.uid === me.uid) likeCache = { uid: me.uid, at: Date.now(), ids };
+    return ids;
   }
 
-  async personalized(ctx: LibraryContext): Promise<SourceHome> {
-    const data = await ctx.call("personalized", {});
-    const songs = tracks(ctx, data.songListVos, 12).rows;
-    return { title: "私人定制", sections: [{ title: label(data.title) || "为你推荐", tracks: songs }] };
-  }
+  return {
+    async profile(_, signal) {
+      return session.refreshProfile(signal);
+    },
 
-  async stations(ctx: LibraryContext, offset: number): Promise<SourcePageRows<Show>> {
-    if (start(offset)) return { rows: [], nextOffset: offset, more: false };
-    const data = await ctx.call("stations", {});
-    const rows: Show[] = [];
-    const scenes = new Map<string, { type: string; code: string }>();
-    for (const raw of entries(data.categoryList, 20)) {
-      const group = record(raw), type = group.type;
-      if (type !== "scene" && type !== "mode") continue;
-      for (const value of entries(group.detailList, 150)) {
-        const item = record(value), code = item.code, title = label(item.title);
-        if (!title || typeof code !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(code)) continue;
-        const id = type + "-" + code;
-        if (scenes.has(id) || scenes.size >= 250) continue;
-        scenes.set(id, { type, code });
-        rows.push({ id, title, subtitle: label(item.subTitle) });
+    async signOut(_, signal) {
+      likeCache = undefined;
+      await session.signOut(signal);
+    },
+
+    async playlists({ offset }, signal): Promise<SourcePageRows<CloudList>> {
+      const me = session.requireMember();
+      const start = validOffset(offset);
+      const body = await session.call("/api/user/playlist", {
+        uid: me.uid, limit: pageSize, offset: start, includeVideo: false,
+      }, signal, true);
+      const rawRows = list(body.playlist);
+      const rows = rawRows.map(item => mapCloudList(item, me.uid)).filter((x): x is CloudList => !!x);
+      return {
+        rows,
+        more: Boolean(body.more) && rawRows.length > 0,
+        nextOffset: start + rawRows.length,
+      };
+    },
+
+    async playlist({ id, offset }, signal): Promise<SourcePageRows<Track>> {
+      session.requireMember();
+      const pid = validNumericId(id);
+      const start = validOffset(offset);
+      const body = await session.call("/api/v6/playlist/detail", { id: pid, n: 100_000, s: 0 }, signal, true);
+      const pl = row(body.playlist);
+      if (!positive(pl.id)) throw new SourceError("unavailable");
+      const allIds = list(pl.trackIds).map(item => positive(row(item).id)).filter((n): n is number => !!n);
+      if (allIds.length) {
+        const slice = allIds.slice(start, start + pageSize);
+        const rows = await fetchSongDetails(session, slice, signal);
+        return { rows, more: start + slice.length < allIds.length, nextOffset: start + slice.length };
       }
-    }
-    this.scenes = scenes;
-    return { rows, nextOffset: rows.length, more: false };
-  }
+      const fallback = list(pl.tracks).map(item => mapSong(item)).filter((t): t is Track => !!t);
+      const rows = fallback.slice(start, start + pageSize);
+      return { rows, more: start + rows.length < fallback.length, nextOffset: start + rows.length };
+    },
 
-  async roaming(ctx: LibraryContext, id?: string): Promise<Track[]> {
-    const selection = id === undefined ? { type: "mode", code: "DEFAULT" } : this.scenes.get(id);
-    if (!selection) throw new SourceError("unavailable");
-    const data = await ctx.call("roaming", selection);
-    return tracks(ctx, data.records, 3).rows;
-  }
+    async createPlaylist({ title }, signal): Promise<CloudList> {
+      const me = session.requireMember();
+      const name = validTitle(title);
+      const body = await session.call("/api/playlist/create", {
+        name, privacy: "0", type: "NORMAL",
+      }, signal, true);
+      const created = mapCloudList(body.playlist, me.uid);
+      if (!created) throw new SourceError("format");
+      return { ...created, owned: true };
+    },
 
-  async profile(ctx: LibraryContext): Promise<SourceProfile> {
-    const data = await ctx.call("profile", {});
-    const name = label(data.nickname, 80);
-    if (!name) throw new SourceError("format");
-    const bio = label(data.signature, 300);
-    const memberships = Array.isArray(data.fullVipDetail) ? data.fullVipDetail.slice(0, 32).map(record) : [];
-    const active = memberships.filter(item => (number(item.expireTime) ?? 0) > Date.now()).map(item => number(item.type));
-    const membership = active.includes(15) ? "黑胶 SVIP" : active.includes(6) ? "黑胶 VIP" : undefined;
-    return { name, ...(bio ? { bio } : {}), ...(membership ? { membership } : {}) };
-  }
+    async renamePlaylist({ id, title }, signal) {
+      session.requireMember();
+      await session.call("/api/playlist/update/name", {
+        id: validNumericId(id), name: validTitle(title),
+      }, signal, true);
+    },
 
-  async playlists(ctx: LibraryContext, offset: number): Promise<SourcePageRows<CloudList>> {
-    const position = start(offset);
-    const cursor = position ? this.cursor : { owned: true, next: 0, offset: 0 };
-    if (!cursor || cursor.next !== position) throw new SourceError("unavailable");
-    // The created and subscribed collections have independent offsets. Never
-    // use a displayed row index when advancing either one.
-    const rows: CloudList[] = [], seen = new Set<string>();
-    let current = cursor, consumed = 0, next: LibraryCursor | undefined;
-    for (let i = 0; i < 2; i++) {
-      const { owned } = current;
-      const data = await ctx.call(owned ? "created" : "collected", { limit: pageSize, offset: current.offset });
-      const records = entries(data.records, pageSize + 1);
-      for (const entry of records) {
-        const raw = record(entry), id = raw.id, title = label(raw.name);
-        if (!identifier(id) || !title || raw.deleted || raw.visible === false || seen.has(id) ||
-            (position && this.lists.has(id))) continue;
-        seen.add(id);
-        const fixed = !owned || id === this.star || number(raw.specialType) === 5;
-        rows.push({ id, title, count: number(raw.trackCount) ?? 0, owned, fixed });
+    async deletePlaylist({ id }, signal) {
+      session.requireMember();
+      await session.call("/api/playlist/remove", {
+        ids: JSON.stringify([validNumericId(id)]),
+      }, signal, true);
+    },
+
+    async addToPlaylist({ id, trackId }, signal) {
+      session.requireMember();
+      const pid = validNumericId(id);
+      const sid = songIdOf(trackId);
+      if (!sid) throw new SourceError("unmatched");
+      await session.call("/api/playlist/manipulate/tracks", {
+        pid, trackIds: JSON.stringify([sid]), op: "add", imme: "true",
+      }, signal, true);
+    },
+
+    async removeFromPlaylist({ id, trackId }, signal) {
+      session.requireMember();
+      const pid = validNumericId(id);
+      const sid = songIdOf(trackId);
+      if (!sid) throw new SourceError("unmatched");
+      await session.call("/api/playlist/manipulate/tracks", {
+        pid, trackIds: JSON.stringify([sid]), op: "del", imme: "true",
+      }, signal, true);
+    },
+
+    async movePlaylistTrack({ id, from, to }, signal) {
+      session.requireMember();
+      const pid = validNumericId(id);
+      const body = await session.call("/api/v6/playlist/detail", { id: pid, n: 100_000, s: 0 }, signal, true);
+      const pl = row(body.playlist);
+      const ids = list(pl.trackIds).map(item => positive(row(item).id)).filter((n): n is number => !!n);
+      if (!Number.isInteger(from) || !Number.isInteger(to) || from < 0 || to < 0 || from >= ids.length || to >= ids.length) {
+        throw new SourceError("format");
       }
-      // A full created page can be followed by the special hearts list.
-      // It must not consume the first ordinary entry on the next page.
-      const ordinary = records.length === pageSize + 1 && owned &&
-        number(record(records[pageSize]).specialType) === 5 ? pageSize : records.length;
-      consumed += records.length;
-      if (hasMore(data, ordinary, current.offset, data.recordCount)) {
-        next = { owned, next: position + consumed, offset: current.offset + ordinary };
-        break;
-      }
-      if (!owned) break;
-      current = { owned: false, next: position + consumed, offset: 0 };
-      if (rows.length) { next = current; break; }
-    }
-    if (!position) this.lists.clear();
-    for (const list of rows) this.lists.set(list.id, { ...list });
-    while (this.lists.size > 5000) this.lists.delete(this.lists.keys().next().value!);
-    this.cursor = next;
-    return { rows, nextOffset: position + consumed, more: !!next };
-  }
+      if (from === to) return;
+      const [moved] = ids.splice(from, 1);
+      ids.splice(to, 0, moved);
+      await session.call("/api/playlist/manipulate/tracks", {
+        pid, trackIds: JSON.stringify(ids), op: "update",
+      }, signal, true);
+    },
 
-  async playlist(ctx: LibraryContext, id: string, offset: number): Promise<SourcePageRows<Track>> {
-    if (!identifier(id)) throw new SourceError("format");
-    const data = await ctx.call("listTracks", { playlistId: id, offset: start(offset), limit: pageSize });
-    if (data.id !== id) throw new SourceError("unmatched");
-    const page = tracks(ctx, data.tracks, pageSize);
-    if (this.lists.get(id)?.owned && id !== this.star) {
-      const old = this.displayed;
-      const ids = offset === 0 ? [] : old?.list === id && old.next === offset ? old.ids : undefined;
-      if (ids && ids.length + page.rows.length <= 5000) {
-        ids.push(...page.rows.map(track => track.id));
-        this.displayed = { list: id, ids, next: offset + page.consumed };
-      } else this.displayed = undefined;
-    }
-    return { rows: page.rows, nextOffset: offset + page.consumed,
-      more: hasMore(data, page.consumed, offset, data.trackCount) };
-  }
+    async liked({ offset }, signal): Promise<SourcePageRows<Track>> {
+      const start = validOffset(offset);
+      const ids = await likedIds(signal);
+      const slice = ids.slice(start, start + pageSize);
+      const rows = await fetchSongDetails(session, slice, signal);
+      return { rows, more: start + slice.length < ids.length, nextOffset: start + slice.length };
+    },
 
-  async like(ctx: LibraryContext, id: string, on: boolean) {
-    if (typeof on !== "boolean") throw new SourceError("format");
-    const songId = await ctx.songID(id);
-    await ctx.call("like", { songId, isLike: on });
-  }
+    async like({ id, on }, signal) {
+      session.requireMember();
+      const sid = songIdOf(id);
+      if (!sid) throw new SourceError("unmatched");
+      await session.call("/api/radio/like", {
+        trackId: sid, like: Boolean(on), alg: "itembased", time: "3",
+      }, signal, true);
+      likeCache = undefined;
+    },
 
-  async edit(ctx: LibraryContext, id: string, trackId: string, removeAt?: number) {
-    const list = this.lists.get(id);
-    if (!list?.owned || list.fixed || id === this.star) throw new SourceError("denied");
-    const view = this.displayed;
-    if (removeAt !== undefined && (!Number.isSafeInteger(removeAt) || removeAt < 0 ||
-        view?.list !== id || view.ids[removeAt] !== trackId)) throw new SourceError("unmatched");
-    const songId = await ctx.songID(trackId);
-    // Recheck after translating a public ID. The user may have reloaded or
-    // switched lists before the platform supplied the recording identity.
-    if (this.lists.get(id) !== list || list.fixed || (removeAt !== undefined && this.displayed !== view))
-      throw new SourceError("unmatched");
-    await ctx.call(removeAt === undefined ? "addSong" : "removeSong", { playlistId: id, songId });
-    if (this.displayed?.list === id) this.displayed = undefined;
-  }
+    async recent({ offset }, signal): Promise<SourcePageRows<Track>> {
+      session.requireMember();
+      const start = validOffset(offset);
+      const body = await session.call("/api/play-record/song/list", { limit: 100 }, signal, true);
+      const all = list(row(body.data).list)
+        .map(entry => mapSong(row(entry).data))
+        .filter((t): t is Track => !!t);
+      const rows = all.slice(start, start + pageSize);
+      return { rows, more: start + rows.length < all.length, nextOffset: start + rows.length };
+    },
 
-  async liked(ctx: LibraryContext, offset: number) {
-    start(offset);
-    if (!this.star) {
-      const star = await ctx.call("star", {});
-      if (!identifier(star.id)) throw new SourceError("format");
-      this.star = star.id;
-      const known = this.lists.get(star.id);
-      if (known) known.fixed = true;
-    }
-    return this.playlist(ctx, this.star, offset);
-  }
+    async saveAlbum({ id, on }, signal) {
+      session.requireMember();
+      await session.call("/api/album/" + (on ? "sub" : "unsub"), { id: validNumericId(id) }, signal, true);
+    },
 
-  async recent(ctx: LibraryContext, offset: number): Promise<SourcePageRows<Track>> {
-    // The service exposes a bounded history snapshot, not numbered pages.
-    if (start(offset)) return { rows: [], more: false, nextOffset: offset };
-    const data = await ctx.call("recent", {});
-    const page = tracks(ctx, data.songListVo, 300);
-    return { rows: page.rows, nextOffset: page.consumed, more: false };
-  }
+    async savedAlbums({ offset }, signal): Promise<SourcePageRows<CollectionRef>> {
+      session.requireMember();
+      const start = validOffset(offset);
+      const body = await session.call("/api/album/sublist", {
+        offset: start, limit: pageSize, total: true,
+      }, signal, true);
+      const rawRows = list(body.data);
+      const rows = rawRows.map(mapAlbumCollection).filter((c): c is CollectionRef => !!c);
+      const total = positive(body.count) ?? 0;
+      const more = typeof body.hasMore === "boolean" ? body.hasMore : start + rawRows.length < total;
+      return { rows, more, nextOffset: start + rawRows.length };
+    },
+
+    async followArtist({ id, on }, signal) {
+      session.requireMember();
+      const aid = validNumericId(id);
+      await session.call("/api/artist/" + (on ? "sub" : "unsub"), {
+        artistId: aid, artistIds: JSON.stringify([aid]),
+      }, signal, true);
+    },
+
+    async fm(_, signal) {
+      return session.fm(signal);
+    },
+
+    async stations({ offset }): Promise<SourcePageRows<Show>> {
+      session.requireMember();
+      const start = validOffset(offset);
+      if (start > 0) return { rows: [], more: false, nextOffset: start };
+      return {
+        rows: [{ id: "personal-fm", title: "私人 FM", subtitle: "根据你的听歌口味持续推荐" }],
+        more: false,
+        nextOffset: 1,
+      };
+    },
+
+    async stationNext({ id }, signal) {
+      if (id !== "personal-fm") throw new SourceError("unavailable");
+      return session.fm(signal);
+    },
+
+    async shows({ offset }, signal): Promise<SourcePageRows<Show>> {
+      session.requireMember();
+      const start = validOffset(offset);
+      const body = await session.call("/api/djradio/get/subed", {
+        offset: start, limit: pageSize, total: true,
+      }, signal, true);
+      const rawRows = list(body.djRadios);
+      const rows = rawRows.map(item => mapShow(item, true)).filter((s): s is Show => !!s);
+      return { rows, more: Boolean(body.hasMore) && rawRows.length > 0, nextOffset: start + rawRows.length };
+    },
+
+    async show({ id, offset }, signal): Promise<SourcePageRows<Track>> {
+      const rid = validNumericId(id);
+      const start = validOffset(offset);
+      const body = await session.call("/api/dj/program/byradio", {
+        radioId: rid, offset: start, limit: pageSize, asc: false,
+      }, signal);
+      const rawRows = list(body.programs);
+      const rows = rawRows.map(mapEpisode).filter((t): t is Track => !!t);
+      const total = positive(body.count) ?? 0;
+      const more = typeof body.more === "boolean" ? body.more : start + rawRows.length < total;
+      return { rows, more, nextOffset: start + rawRows.length };
+    },
+
+    async subscribeShow({ id, on }, signal) {
+      session.requireMember();
+      await session.call("/api/djradio/" + (on ? "sub" : "unsub"), { id: validNumericId(id) }, signal, true);
+    },
+
+    async likeComment({ trackId, id, on }, signal) {
+      session.requireMember();
+      const sid = songIdOf(trackId);
+      if (!sid) throw new SourceError("unmatched");
+      const cid = validNumericId(id);
+      await session.call("/api/v1/comment/" + (on ? "like" : "unlike"), {
+        threadId: `R_SO_4_${sid}`, commentId: cid,
+      }, signal, true);
+    },
+  };
 }

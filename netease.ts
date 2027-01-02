@@ -1,454 +1,428 @@
-import { batch, signal } from "nsh";
-import { qualityRequest } from "./quality";
+import { signal } from "nsh";
 import { SourceError, type Stream } from "./host/audioSource";
-import { cloudID, openID, trackSource, type Track } from "./host/media";
-import type { NetEaseCatalog } from "./catalog";
-import { CloudLibrary, type LibraryContext } from "./library";
-import { ApiError, openSong, type NetEaseApi, type OpenSong } from "./neteaseApi";
 import type { LyricDocument } from "./host/lyrics";
-import type { MediaQuery, SourceActions, SourcePageRows } from "./host/source";
+import type { CollectionRef, Track } from "./host/media";
+import type { AccountStatus, MediaQuery, SourceHome, SourceProfile } from "./host/source";
+import { NetEaseCatalog } from "./catalog";
+import { EapiClient, EapiError, list, positive, row, text, withTransientRetry, type Row } from "./eapi";
+import { parseNetEaseLyrics } from "./lyrics";
 import { matchTrack } from "./matching";
+import { qr } from "./qr";
+import { qualityRequest, rendition } from "./quality";
 
-type API = Pick<NetEaseApi, "guest" | "qr" | "poll" | "search" | "detail" | "stream" | "lyrics" | "library">;
-type Access = { open(path: string): Promise<string>; close(handle: string): void; qr(text: string): string };
-type Status = "disconnected" | "connecting" | "guest" | "member";
-type Session = { handle: string; token: string; epoch: AbortController };
-type Lookup = { promise: Promise<string>; controller: AbortController; users: number };
+const qrOrigin = "https://music.163.com/login?codekey=";
+const scanDeadlineMs = 240_000;
+const pollIntervalMs = 2_000;
+const idleNotice = "扫码登录网易云账号，解锁完整曲库、音质播放与个人歌单。";
 
-const noAccount = "未连接开放平台，仍可浏览公开曲库。";
-const clean = (v: string) => v.trim().toLowerCase().replace(/\s+/g, " ");
-function describe(e: unknown) {
-  switch ((e as { code?: string } | null)?.code) {
-    case "ERR_ACCESS_DENIED": return "授权文件无法读取，请重新选择本机 JSON 文件。";
-    case "ERR_PROFILE_FORMAT": return "请检查授权文件大小和 appId、privateKey、device 字段。";
-    case "ERR_PROFILE_KEY": return "私钥格式不支持，请核对应用授权文件。";
+const levelToBitrate: Record<string, number> = {
+  standard: 128_000,
+  higher: 192_000,
+  exhigh: 320_000,
+  lossless: 999_000,
+  hires: 999_000,
+  jyeffect: 999_000,
+  jymaster: 999_000,
+  sky: 999_000,
+  vivid: 999_000,
+};
+
+const flacLevels = new Set(["lossless", "hires", "jyeffect", "jymaster", "sky", "vivid"]);
+const allowedFormats = new Set(["mp3", "flac", "ogg", "wav", "m4a", "aac", "alac", "opus", "eac3", "ac4"]);
+
+export type AccountIdentity = {
+  uid: number;
+  profile: SourceProfile;
+};
+
+export function songIdOf(trackId: string): number | undefined {
+  const m = /^netease:([1-9]\d*)$/.exec(trackId);
+  if (!m) return;
+  const n = Number(m[1]);
+  return Number.isSafeInteger(n) && n > 0 ? n : undefined;
+}
+
+export function normalizeMediaUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || !raw.trim() || raw.length > 8192) return;
+  const upgraded = raw.trim().replace(/^http:\/\//i, "https://");
+  try {
+    const parsed = new URL(upgraded);
+    if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port || parsed.hash) return;
+    const host = parsed.hostname.toLowerCase();
+    if (!/(?:^|\.)(?:music\.126\.net|126\.net|163\.com)$/.test(host)) return;
+    return parsed.href;
+  } catch {
+    return;
   }
-  if (e instanceof ApiError) {
-    if (e.reason === "denied" || e.reason === "signIn" || e.reason === "expired")
-      return "平台未接受应用授权，请核对授权文件与设备信息。";
-    return e.message;
-  }
-  return "无法连接网易云开放平台，请核对授权文件并重试。";
 }
 
-function live(signal: AbortSignal) {
-  if (signal.aborted) throw new DOMException("操作已取消。", "AbortError");
+export function mapSong(raw: unknown, albumFallback?: Row): Track | undefined {
+  const item = row(raw);
+  const id = positive(item.id);
+  const title = text(item.name);
+  if (!id || !title) return;
+  const artistsRaw = list(item.ar ?? item.artists).map(row);
+  const artistNames = artistsRaw.map(a => text(a.name)).filter(Boolean).join(" / ");
+  const album = row(item.al ?? item.album);
+  const pic = text(album.picUrl ?? item.picUrl ?? albumFallback?.picUrl);
+  const durationMs = positive(item.dt ?? item.duration) ?? 0;
+  return {
+    id: `netease:${id}`,
+    title,
+    artist: artistNames || "未知歌手",
+    artistID: positive(artistsRaw[0]?.id),
+    album: text(album.name) || text(albumFallback?.name),
+    albumID: positive(album.id) ?? positive(albumFallback?.id),
+    artwork: NetEaseCatalog.artworkURL(pic),
+    duration: durationMs / 1000,
+  };
 }
 
-function project(song: OpenSong): Track {
-  const { title, artist, album, artwork, duration } = song;
-  return { id: "netease-open:" + song.id, title, artist, album, duration, ...(artwork ? { artwork } : {}) };
+export function mapPlaylistCollection(raw: unknown): CollectionRef | undefined {
+  const item = row(raw);
+  const id = positive(item.id);
+  const title = text(item.name);
+  if (!id || !title) return;
+  const count = positive(item.trackCount ?? item.songCount) ?? 0;
+  const subtitle = text(item.copywriter) || text(row(item.creator).nickname) || "网易云音乐";
+  const pic = text(item.picUrl ?? item.coverImgUrl);
+  return {
+    source: "netease",
+    kind: "playlist",
+    id,
+    title,
+    subtitle,
+    count,
+    artwork: NetEaseCatalog.artworkURL(pic),
+  };
 }
 
-// App credentials, the anonymous token and the optional personal session have
-// different lifetimes. None of them belongs to the library, history or queue.
+function profileFrom(body: Row): AccountIdentity | undefined {
+  const p = row(body.profile);
+  const uid = positive(p.userId);
+  const name = text(p.nickname, 80);
+  if (!uid || !name) return;
+  const vipType = typeof p.vipType === "number" ? p.vipType : 0;
+  const membership = vipType > 0 ? "黑胶 VIP" : undefined;
+  const bio = text(p.signature, 300) || undefined;
+  return { uid, profile: { name, ...(bio ? { bio } : {}), ...(membership ? { membership } : {}) } };
+}
+
+function connected(this: { status(): AccountStatus }): boolean {
+  return this.status() === "member";
+}
+
 export class NetEaseSession {
-  readonly status = signal<Status>("disconnected");
-  // A computed created outside a mounted view belongs to the host's lifetime
-  // and can retain this session after uninstall. Read the live signal directly.
-  connected() {
-    const status = this.status();
-    return status === "guest" || status === "member";
-  }
-  readonly scanning = signal(false);
+  readonly status = signal<AccountStatus>("disconnected");
+  readonly notice = signal(idleNotice);
   readonly matrix = signal<string[]>([]);
-  readonly notice = signal(noAccount);
-  private pending?: AbortController;
-  private auth?: Session;
-  private guest = "";
-  private expires = 0;
-  private scan?: AbortController;
-  private pollTimer?: number;
-  private scanDeadline?: number;
-  private library = new CloudLibrary();
-  private readonly ids = new Map<number, string>();
-  private readonly lookups = new Map<number, Lookup>();
+  readonly connected = connected;
+
+  private cookies: Record<string, string> = {};
+  private identity?: AccountIdentity;
+  private epoch = 0;
+  private scanController?: AbortController;
+  private scanTimer?: ReturnType<typeof setTimeout>;
+  private readonly pollMs: number;
+  private readonly retryDelayMs: number;
 
   constructor(
-    private readonly access: Access,
-    private readonly api: API,
-    private readonly changed: (expired?: boolean) => void,
+    readonly api: EapiClient,
+    private readonly onChanged: (expired: boolean) => void,
     private readonly online: () => boolean,
-    private readonly catalog?: Pick<NetEaseCatalog, "song">,
-  ) {}
+    private readonly catalog: NetEaseCatalog,
+    options: { pollMs?: number; retryDelayMs?: number } = {},
+  ) {
+    this.pollMs = options.pollMs ?? pollIntervalMs;
+    this.retryDelayMs = options.retryDelayMs ?? 250;
+  }
 
-  async connect(path: string): Promise<void> {
-    if (!path || !this.online()) return;
-    this.disconnect();
-    const request = this.pending = new AbortController();
-    this.status.set("connecting");
-    this.notice.set("正在验证应用授权…");
-    let handle: string | undefined;
-    try {
-      handle = await this.access.open(path);
-      live(request.signal);
-      if (!this.online()) return;
-      const token = await this.api.guest(handle, request.signal);
-      live(request.signal);
-      if (!this.online()) return;
-      if (!token) throw new ApiError("format");
-      this.guest = token;
-      this.auth = { handle, token, epoch: new AbortController() };
-      handle = undefined;
-      batch(() => {
-        this.status.set("guest");
-        this.notice.set("已连接开放平台，当前以游客身份使用。");
-      });
-      this.changed();
-    } catch (e) {
-      if (!request.signal.aborted) this.notice.set(describe(e));
-    } finally {
-      if (handle) this.access.close(handle);
-      if (this.pending === request) {
-        this.pending = undefined;
-        if (!this.auth) {
-          this.status.set("disconnected");
-          if (!this.online()) this.notice.set(noAccount);
+  scanning(): boolean {
+    return this.status() === "connecting";
+  }
+
+  account(): AccountIdentity | undefined {
+    return this.status() === "member" ? this.identity : undefined;
+  }
+
+  requireMember(): AccountIdentity {
+    if (!this.online()) throw new SourceError("offline");
+    const me = this.account();
+    if (!me || !this.cookies.MUSIC_U) throw new SourceError("signIn");
+    return me;
+  }
+
+  sessionCookies(): Record<string, string> {
+    return { ...this.cookies };
+  }
+
+  async call(path: string, data: Record<string, unknown> = {}, signal?: AbortSignal, auth = false): Promise<Row> {
+    if (auth) this.requireMember();
+    else if (!this.online()) throw new SourceError("offline");
+    const generation = this.epoch;
+    return this.api.post(path, data, {
+      signal,
+      cookies: this.cookies,
+      onCookies: incoming => {
+        if (generation === this.epoch && this.status() === "member") {
+          Object.assign(this.cookies, incoming);
         }
-      }
-    }
+      },
+      onExpired: () => {
+        if (generation === this.epoch && this.status() === "member") {
+          this.reset(true, "登录已过期，请重新扫码登录。");
+        }
+      },
+    });
+  }
+
+  private clearScan() {
+    if (this.scanTimer) { clearTimeout(this.scanTimer); this.scanTimer = undefined; }
+    if (this.scanController) { this.scanController.abort(); this.scanController = undefined; }
+    this.matrix.set([]);
+  }
+
+  private reset(expired: boolean, message: string) {
+    const wasConnected = this.status() === "member";
+    this.epoch++;
+    this.clearScan();
+    this.api.cancelAll();
+    this.cookies = {};
+    this.identity = undefined;
+    this.status.set("disconnected");
+    this.notice.set(message);
+    if (wasConnected) this.onChanged(expired);
   }
 
   cancelScan() {
-    clearTimeout(this.pollTimer);
-    clearTimeout(this.scanDeadline);
-    this.scan?.abort();
-    this.scan = undefined;
-    batch(() => {
-      this.matrix.set([]);
-      if (this.scanning()) this.notice.set("已取消扫码，仍以游客身份使用。");
-      this.scanning.set(false);
-    });
+    if (!this.scanning()) return;
+    this.epoch++;
+    this.clearScan();
+    this.status.set("disconnected");
+    this.notice.set(idleNotice);
+  }
+
+  disconnect() {
+    this.reset(false, idleNotice);
+  }
+
+  async signOut(signal?: AbortSignal): Promise<void> {
+    const oldCookies = { ...this.cookies };
+    const wasOnline = this.online();
+    this.disconnect();
+    if (wasOnline && oldCookies.MUSIC_U) {
+      try { await this.api.post("/api/logout", {}, { signal, cookies: oldCookies }); }
+      catch { /* Local sign-out always succeeds. */ }
+    }
   }
 
   async startScan(): Promise<void> {
-    const auth = this.auth;
-    if (!auth || !this.online() || this.status() !== "guest" || this.scanning()) return;
-    const scan = this.scan = new AbortController();
-    const current = () => this.scan === scan && this.auth === auth && !scan.signal.aborted;
-    const stop = (message: string) => {
-      if (!current()) return;
-      this.cancelScan();
-      this.notice.set(message);
-    };
-    const expired = "二维码已过期，请重新扫码。";
-    const failed = "本次扫码未完成，请重试。";
-    const failure = (e: unknown) => {
-      if (!current()) return;
-      if (e instanceof ApiError && e.reason === "expired") this.expire(auth);
-      else stop(failed);
-    };
-    this.scanning.set(true);
-    this.notice.set("正在获取二维码…");
-    const until = Date.now() + 300000;
-    this.scanDeadline = setTimeout(() => stop(expired), 300000);
+    if (!this.online()) {
+      this.notice.set("请先开启联网后再扫码登录。");
+      return;
+    }
+    this.cancelScan();
+    const generation = ++this.epoch;
+    const controller = this.scanController = new AbortController();
+    const jar: Record<string, string> = {};
+    this.status.set("connecting");
+    this.notice.set("正在获取网易云登录二维码…");
+
     try {
-      const { key, url } = await this.api.qr(auth.handle, this.guest, scan.signal);
-      if (!current()) return;
-      if (!this.online() || Date.now() >= until) return stop(expired);
-      const rows = this.access.qr(url).split("\n");
-      const size = rows.length;
-      if (size < 21 || size > 177 || (size - 21) % 4 !== 0 ||
-          rows.some(row => row.length !== size || /[^01]/.test(row))) return stop(failed);
-      this.matrix.set(rows);
-      this.notice.set("请用网易云音乐 App 扫码。");
+      const uni = await this.api.post("/api/login/qrcode/unikey", { type: 3 }, {
+        signal: controller.signal,
+        cookies: jar,
+        onCookies: incoming => Object.assign(jar, incoming),
+      });
+      if (generation !== this.epoch || controller.signal.aborted) return;
+      const key = text(uni.unikey, 256);
+      if (!key) throw new EapiError("format");
+      this.matrix.set(qr(qrOrigin + encodeURIComponent(key)).split("\n"));
+      this.notice.set("请用网易云音乐 App 扫码登录。");
+
+      const deadline = Date.now() + scanDeadlineMs;
       const poll = async () => {
-        if (!current()) return;
-        if (!this.online() || Date.now() >= until) return stop(expired);
+        if (generation !== this.epoch || controller.signal.aborted) return;
+        if (Date.now() >= deadline) {
+          this.clearScan();
+          this.status.set("disconnected");
+          this.notice.set("二维码已过期，请重新点击扫码登录。");
+          return;
+        }
         try {
-          const reply = await this.api.poll(auth.handle, this.guest, key, scan.signal);
-          if (!current()) return;
-          if (!this.online() || Date.now() >= until || reply.status === 800) return stop(expired);
-          if (reply.status === 803 && reply.token) {
-            this.cancelScan();
-            this.swap(auth.handle, reply.token, "member", "已扫码登录，可播范围以网易云授权为准。", reply.expiresIn);
+          const check = await this.api.post(
+            "/api/login/qrcode/client/login",
+            { key, type: 3 },
+            {
+              signal: controller.signal,
+              cookies: jar,
+              allowCodes: [800, 801, 802, 803],
+              onCookies: incoming => Object.assign(jar, incoming),
+            },
+          );
+          if (generation !== this.epoch || controller.signal.aborted) return;
+          const code = Number(check.code);
+          if (code === 800) {
+            this.clearScan();
+            this.status.set("disconnected");
+            this.notice.set("二维码已过期，请重新点击扫码登录。");
             return;
           }
-          if (reply.status !== 801 && reply.status !== 802) return stop(failed);
-          this.notice.set(reply.status === 802 ? "已扫码，请在手机上确认。" : "请用网易云音乐 App 扫码。");
-          this.pollTimer = setTimeout(() => { void poll(); }, 2000);
-        } catch (e) { failure(e); }
+          if (code === 802) {
+            this.notice.set("已扫码，请在手机上确认登录。");
+          } else if (code === 803) {
+            if (!jar.MUSIC_U) throw new EapiError("signIn");
+            const acc = await this.api.post("/api/w/nuser/account/get", {}, {
+              signal: controller.signal,
+              cookies: jar,
+              onCookies: incoming => Object.assign(jar, incoming),
+            });
+            if (generation !== this.epoch || controller.signal.aborted) return;
+            const me = profileFrom(acc);
+            if (!me) throw new EapiError("signIn");
+            this.clearScan();
+            this.cookies = { ...jar };
+            this.identity = me;
+            this.status.set("member");
+            this.notice.set(`已登录：${me.profile.name}`);
+            this.onChanged(false);
+            return;
+          }
+          this.scanTimer = setTimeout(() => { void poll(); }, this.pollMs);
+        } catch {
+          if (generation !== this.epoch || controller.signal.aborted) return;
+          this.clearScan();
+          this.status.set("disconnected");
+          this.notice.set("扫码登录未能完成，请重试。");
+        }
       };
-      this.pollTimer = setTimeout(() => { void poll(); }, 2000);
-    } catch (e) { failure(e); }
+
+      this.scanTimer = setTimeout(() => { void poll(); }, this.pollMs);
+    } catch {
+      if (generation !== this.epoch || controller.signal.aborted) return;
+      this.clearScan();
+      this.status.set("disconnected");
+      this.notice.set("无法获取登录二维码，请稍后重试。");
+    }
   }
 
-  private clearRequests() {
-    const previous = this.auth;
-    this.auth = undefined;
-    previous?.epoch.abort();
-    for (const entry of this.lookups.values()) entry.controller.abort();
-    this.lookups.clear();
-    this.ids.clear();
-    this.library.clear();
-    this.library = new CloudLibrary();
-    this.expires = 0;
-    return previous;
-  }
-
-  private swap(handle: string, token: string, status: "guest" | "member", message: string, ttl?: number) {
-    this.clearRequests();
-    this.auth = { handle, token, epoch: new AbortController() };
-    this.expires = ttl ? Date.now() + ttl * 1000 : 0;
-    batch(() => { this.status.set(status); this.notice.set(message); });
-    this.changed();
-  }
-
-  switchToGuest() {
-    this.cancelScan();
-    if (this.auth && this.status() === "member")
-      this.swap(this.auth.handle, this.guest, "guest", "已退出个人账号，继续以游客身份使用。");
-  }
-
-  disconnect(expired = false) {
-    this.cancelScan();
-    this.pending?.abort();
-    this.pending = undefined;
-    const previous = this.clearRequests();
-    this.guest = "";
-    if (previous) this.access.close(previous.handle);
-    batch(() => { this.status.set("disconnected"); this.notice.set(noAccount); });
-    if (previous) this.changed(expired);
-  }
-
-  private expire(auth: Session) {
-    if (auth !== this.auth) return;
-    const member = this.status() === "member";
-    // Expiry terminates the session. Never send subsequent playback, lyrics
-    // or library requests using another identity.
-    this.disconnect(true);
-    this.notice.set(member ? "登录已过期，已断开连接。" : "应用授权已失效，请重新选择授权文件。");
-  }
-
-  private requireOnline(request: AbortSignal) {
-    live(request);
+  async refreshProfile(signal: AbortSignal): Promise<SourceProfile | null> {
     if (!this.online()) throw new SourceError("offline");
+    if (this.status() !== "member" || !this.cookies.MUSIC_U) return null;
+    const generation = this.epoch;
+    const body = await this.call("/api/w/nuser/account/get", {}, signal, true);
+    if (generation !== this.epoch) return null;
+    const me = profileFrom(body);
+    if (!me) {
+      this.reset(true, "登录已过期，请重新扫码登录。");
+      return null;
+    }
+    this.identity = me;
+    this.notice.set(`已登录：${me.profile.name}`);
+    return me.profile;
   }
 
-  private async request<T>(signal: AbortSignal,
-    job: (auth: Session, signal: AbortSignal) => Promise<T>): Promise<T> {
-    live(signal);
+  async resolve(track: Track, signal: AbortSignal, quality?: string): Promise<Stream> {
     if (!this.online()) throw new SourceError("offline");
-    const auth = this.auth;
-    if (!auth) throw new SourceError("setup");
-    if (this.expires && Date.now() >= this.expires) {
-      this.expire(auth);
-      throw new SourceError("expired");
-    }
-    const controller = new AbortController();
-    const cancel = () => controller.abort();
-    signal.addEventListener("abort", cancel, { once: true });
-    auth.epoch.signal.addEventListener("abort", cancel, { once: true });
+    const id = songIdOf(track.id);
+    if (!id) throw new SourceError("unmatched");
+    const requested = quality && qualityRequest(quality) ? quality : "exhigh";
+    const encodeType = flacLevels.has(requested) ? "flac" : "mp3";
+
+    let body: Row;
     try {
-      const result = await job(auth, controller.signal);
-      live(controller.signal);
-      if (!this.online()) throw new SourceError("offline");
-      return result;
-    } catch (e) {
-      live(controller.signal);
-      if (e instanceof SourceError) throw e;
-      if (e instanceof ApiError) {
-        if (e.reason === "expired" || (e.reason === "signIn" && this.status() === "member")) this.expire(auth);
-        throw new SourceError(e.reason);
+      body = await withTransientRetry(
+        () => this.call("/api/song/enhance/player/url/v1", {
+          ids: JSON.stringify([id]),
+          level: requested,
+          encodeType,
+        }, signal),
+        signal,
+        3,
+        this.retryDelayMs,
+      );
+    } catch (error) {
+      if (!(error instanceof EapiError) || !error.transient) throw error;
+      body = await withTransientRetry(
+        () => this.call("/api/song/enhance/player/url", {
+          ids: JSON.stringify([id]),
+          br: levelToBitrate[requested] ?? 320_000,
+        }, signal),
+        signal,
+        2,
+        this.retryDelayMs,
+      );
+    }
+
+    const items = list(body.data).map(row);
+    const item = items.find(entry => positive(entry.id) === id) ?? items[0];
+    if (!item) throw new SourceError("unavailable");
+    const code = typeof item.code === "number" ? item.code : 200;
+    const url = normalizeMediaUrl(item.url);
+    if (!url || code !== 200) {
+      throw new SourceError(this.status() === "member" ? "unavailable" : "signIn");
+    }
+
+    const format = text(item.type, 16).toLowerCase();
+    if (format && !allowedFormats.has(format)) throw new SourceError("format");
+
+    const info = rendition(item);
+    if (!info.quality) info.quality = requested;
+    if (!info.format && format) info.format = format;
+
+    const trial = row(item.freeTrialInfo);
+    const start = typeof trial.start === "number" ? trial.start : undefined;
+    const end = typeof trial.end === "number" ? trial.end : undefined;
+    const hasTrial = item.freeTrialInfo != null || row(item.freeTrialPrivilege).listenType === 1;
+    if (hasTrial) {
+      if (start !== undefined && end !== undefined && Number.isFinite(start) && Number.isFinite(end) &&
+          start >= 0 && end > start && end <= 86_400) {
+        return { url, ...info, preview: { start, end } };
       }
-      throw new SourceError("network");
-    } finally {
-      signal.removeEventListener("abort", cancel);
-      auth.epoch.signal.removeEventListener("abort", cancel);
+      throw new SourceError(this.status() === "member" ? "unavailable" : "signIn");
     }
-  }
 
-  private cloud<T>(signal: AbortSignal, run: (lib: CloudLibrary, ctx: LibraryContext) => Promise<T>) {
-    return this.request(signal, async (auth, child) => {
-      const { handle, token } = auth;
-      if (this.status() !== "member") throw new SourceError("signIn");
-      const lib = this.library;
-      return run(lib, {
-        call: async (operation, payload) => {
-          this.requireOnline(child);
-          const data = await this.api.library(handle, token, operation, payload, child);
-          this.requireOnline(child);
-          return data;
-        },
-        songID: async id => {
-          this.requireOnline(child);
-          if (trackSource({ id }) !== "netease") throw new SourceError("unmatched");
-          const token = openID({ id });
-          if (token) return token;
-          const number = cloudID({ id });
-          if (!number) throw new SourceError("unmatched");
-          const cached = this.ids.get(number);
-          if (cached) return cached;
-          if (!this.catalog) throw new SourceError("unmatched");
-          const track = await this.catalog.song(number, child);
-          this.requireOnline(child);
-          if (track.id !== id) throw new SourceError("unmatched");
-          return this.identify(auth, track, child);
-        },
-        track: raw => {
-          this.requireOnline(child);
-          const value = openSong(raw);
-          if (!value) return;
-          if (value.originalId) this.remember(value.originalId, value.id);
-          return project(value);
-        },
-      });
-    });
-  }
-
-  personalized(signal: AbortSignal) {
-    return this.cloud(signal, (lib, ctx) => lib.personalized(ctx));
-  }
-
-  libraryActions(): SourceActions {
-    return {
-      profile: async (_, signal) => {
-        live(signal);
-        return this.status() === "member" ? this.cloud(signal, (lib, ctx) => lib.profile(ctx)) : null;
-      },
-      signOut: async (_, signal) => {
-        live(signal);
-        this.disconnect();
-      },
-      fm: (_, signal) => this.cloud(signal, (lib, ctx) => lib.roaming(ctx)),
-      stations: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.stations(ctx, offset)),
-      stationNext: ({ id }, signal) => this.cloud(signal, (lib, ctx) => {
-        if (!id) throw new SourceError("format");
-        return lib.roaming(ctx, id);
-      }),
-      like: ({ id, on }, signal) => this.cloud(signal, (lib, ctx) => lib.like(ctx, id, on)),
-      addToPlaylist: ({ id, trackId }, signal) => this.cloud(signal, (lib, ctx) => lib.edit(ctx, id, trackId)),
-      removeFromPlaylist: ({ id, trackId, index }, signal) => this.cloud(signal, (lib, ctx) => {
-        if (!Number.isSafeInteger(index)) throw new SourceError("format");
-        return lib.edit(ctx, id, trackId, index);
-      }),
-      playlists: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.playlists(ctx, offset)),
-      playlist: ({ id, offset }, signal) => this.cloud(signal, (lib, ctx) => lib.playlist(ctx, id, offset)),
-      liked: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.liked(ctx, offset)),
-      recent: ({ offset }, signal) => this.cloud(signal, (lib, ctx) => lib.recent(ctx, offset)),
-    };
-  }
-
-  async search(keyword: string, offset: number, limit: number, signal: AbortSignal): Promise<SourcePageRows<Track>> {
-    return this.request(signal, async ({ handle, token }, request) => {
-      const { rows: songs, nextOffset, more } = await this.api.search(handle, token, keyword, offset, limit, request);
-      this.requireOnline(request);
-      for (const song of songs) if (song.originalId) this.remember(song.originalId, song.id);
-      return { rows: songs.map(project), nextOffset, more };
-    });
-  }
-
-  private remember(publicID: number, id: string) {
-    this.ids.set(publicID, id);
-    if (this.ids.size > 500) this.ids.delete(this.ids.keys().next().value!);
-    return id;
-  }
-
-  private async lookup(auth: Session, track: Track, publicID: number, request: AbortSignal) {
-    const { handle, token } = auth;
-    const query = (track.title + " " + track.artist).trim().slice(0, 256);
-    const { rows: songs } = await this.api.search(handle, token, query, 0, 20, request);
-    this.requireOnline(request);
-    const exact = songs.find(song => song.originalId === publicID);
-    if (exact) return this.remember(publicID, exact.id);
-    // Some search responses omit originalId. A similar name only qualifies
-    // for a metadata check. It never authorizes choosing a different version.
-    const candidates = songs.filter(song => !song.originalId && clean(song.title) === clean(track.title));
-    candidates.sort((a, b) => + (clean(b.artist) === clean(track.artist)) - + (clean(a.artist) === clean(track.artist)));
-    for (const candidate of candidates.slice(0, 3)) {
-      const detail = await this.api.detail(handle, token, candidate.id, request);
-      this.requireOnline(request);
-      if (detail.originalId === publicID) return this.remember(publicID, candidate.id);
-    }
-    throw new SourceError("unmatched");
-  }
-
-  private async identify(auth: Session, track: Track, signal: AbortSignal): Promise<string> {
-    // The same number (or opaque token) may identify an unrelated recording
-    // in another enabled source. Check ownership before consulting this cache.
-    if (trackSource(track) !== "netease") throw new SourceError("unmatched");
-    const open = openID(track);
-    if (open) return open;
-    const publicID = cloudID(track);
-    if (!publicID) throw new SourceError("unmatched");
-    const cached = this.ids.get(publicID);
-    if (cached) return cached;
-    // Lyrics and audio may start together. Share only the identity lookup.
-    // Each consumer still owns its own cancellation and signed network call.
-    let item = this.lookups.get(publicID);
-    if (!item) {
-      const controller = new AbortController();
-      item = { promise: this.lookup(auth, track, publicID, controller.signal), controller, users: 0 };
-      this.lookups.set(publicID, item);
-    }
-    const entry = item;
-    entry.users++;
-    let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      if (!--entry.users) {
-        if (this.lookups.get(publicID) === entry) this.lookups.delete(publicID);
-        entry.controller.abort();
-      }
-    };
-    signal.addEventListener("abort", release, { once: true });
-    try {
-      const id = await entry.promise;
-      live(signal);
-      return id;
-    } finally {
-      signal.removeEventListener("abort", release);
-      release();
-    }
-  }
-
-  resolve(track: Track, signal: AbortSignal, quality?: string): Promise<Stream> {
-    return this.request(signal, async (auth, request) => {
-      if (quality !== undefined && !qualityRequest(quality)) throw new SourceError("unavailable");
-      const id = await this.identify(auth, track, request);
-      this.requireOnline(request);
-      return this.api.stream(auth.handle, auth.token, id, request, quality);
-    });
-  }
-
-  async publicID(trackId: string, signal: AbortSignal): Promise<number> {
-    this.requireOnline(signal);
-    const track = { id: trackId };
-    if (trackSource(track) !== "netease") throw new SourceError("unmatched");
-    const number = cloudID(track);
-    if (number) return number;
-    const key = openID(track);
-    if (!key) throw new SourceError("unmatched");
-    return this.request(signal, async ({ handle, token }, child) => {
-      for (const [original, known] of this.ids) if (known === key) return original;
-      const data = await this.api.detail(handle, token, key, child);
-      this.requireOnline(child);
-      if (!data.originalId) throw new SourceError("unmatched");
-      this.remember(data.originalId, key);
-      return data.originalId;
-    });
-  }
-
-  async findLyrics(query: MediaQuery, signal: AbortSignal) {
-    if (!this.online() || !this.auth) return;
-    return this.request(signal, async ({ handle, token }, child) => {
-      const match = await matchTrack(query, child, async (keyword, offset, limit) => {
-        const page = await this.api.search(handle, token, keyword, offset, limit, child);
-        return { ...page, rows: page.rows.map(project) };
-      });
-      this.requireOnline(child);
-      const key = match && openID(match);
-      if (key) return this.api.lyrics(handle, token, key, child);
-    });
+    return { url, ...info };
   }
 
   async lyrics(track: Track, signal: AbortSignal): Promise<LyricDocument | undefined> {
-    if (!this.online() || !this.auth) return;
-    return this.request(signal, async (auth, request) => {
-      const key = await this.identify(auth, track, request);
-      this.requireOnline(request);
-      return this.api.lyrics(auth.handle, auth.token, key, request);
-    });
+    if (!this.online()) throw new SourceError("offline");
+    const id = songIdOf(track.id);
+    if (!id) return;
+    const body = await this.call("/api/song/lyric/v1", {
+      id, cp: false, lv: 0, tv: 0, rv: 0, kv: 0, yv: 0, ytv: 0, yrv: 0,
+    }, signal);
+    return parseNetEaseLyrics(body);
+  }
+
+  async findLyrics(query: MediaQuery, signal: AbortSignal): Promise<LyricDocument | undefined> {
+    if (!this.online()) throw new SourceError("offline");
+    const matched = await matchTrack(query, signal, this.catalog.searchSongs.bind(this.catalog));
+    if (!matched) return;
+    return this.lyrics(matched, signal);
+  }
+
+  async personalized(signal: AbortSignal): Promise<SourceHome> {
+    this.requireMember();
+    const [songsBody, playlistsBody] = await Promise.all([
+      this.call("/api/v3/discovery/recommend/songs", {}, signal, true),
+      this.call("/api/v1/discovery/recommend/resource", {}, signal, true),
+    ]);
+    const daily = list(row(songsBody.data).dailySongs ?? songsBody.recommend)
+      .map(item => mapSong(item))
+      .filter((t): t is Track => !!t);
+    const lists = list(playlistsBody.recommend)
+      .map(mapPlaylistCollection)
+      .filter((c): c is CollectionRef => !!c);
+    const sections = [];
+    if (daily.length) sections.push({ title: "每日推荐", tracks: daily });
+    if (lists.length) sections.push({ title: "推荐歌单", lists });
+    return { title: "私人定制", sections };
+  }
+
+  async fm(signal: AbortSignal): Promise<Track[]> {
+    this.requireMember();
+    const body = await this.call("/api/v1/radio/get", {}, signal, true);
+    return list(body.data).map(item => mapSong(item)).filter((t): t is Track => !!t);
   }
 }
